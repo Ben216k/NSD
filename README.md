@@ -74,7 +74,7 @@ SPEC.md describes how an unpacked folder is laid out.
 
 I have `scripts/nsp_to_nsd.py` that converts Switch 1 NSPs and XCIs (needs keys). It also currently needs macOS and Python 3.11+.
 
-**This has only been tested on Mac, but it does compile for Windows and Linux.**
+**I have only used this on Mac, but it does compile and pass tests for Windows and Linux.** Let me know if it works well on other platforms.
 
 ### `lib/nsd.h`
 
