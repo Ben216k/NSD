@@ -1,0 +1,9 @@
+.DS_Store
+/build/
+dumper/build/
+__pycache__/
+*.elf
+*.nacp
+*.nro
+*.map
+dumper/local/

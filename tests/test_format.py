@@ -1,0 +1,326 @@
+# SPDX-License-Identifier: MIT
+"""Packs a made-up game with build/nsdtool and reads the result with a second reader, written from SPEC.md and sharing no code."""
+import filecmp, hashlib, random, re, shutil, struct, subprocess, tempfile, unittest
+from compression import zstd
+from pathlib import Path
+
+TOOL = Path(__file__).parent.parent / "build/nsdtool"
+APP, APPLICATION, PATCH, ADDON, DATAPATCH = 0x0100123456780000, 0x80, 0x81, 0x82, 0x84
+META, PROGRAM, DATA, CONTROL, DELTA = 0, 1, 2, 3, 6
+
+
+def run(*args):
+    return subprocess.run([TOOL, *map(str, args)], capture_output=True, text=True)
+
+
+def pfs0(files):
+    names, strings = b"", {}
+    for name in sorted(files):
+        strings[name] = len(names)
+        names += name.encode() + b"\0"
+    tables = 16 + 24 * len(files)
+    names += bytes(-(tables + len(names)) % 32)
+    head, at = struct.pack("<4sIII", b"PFS0", len(files), len(names), 0), 0
+    for name in sorted(files):
+        head += struct.pack("<QQII", at, len(files[name]), strings[name], 0)
+        at += len(files[name])
+    return head + names + b"".join(files[n] for n in sorted(files))
+
+
+def read_pfs0(b):
+    magic, count, size, _ = struct.unpack_from("<4sIII", b)
+    assert magic == b"PFS0"
+    data = 16 + 24 * count + size
+    out = {}
+    for i in range(count):
+        offset, length, name, _ = struct.unpack_from("<QQII", b, 16 + 24 * i)
+        start = 16 + 24 * count + name
+        out[b[start:b.index(b"\0", start)].decode()] = b[data + offset:data + offset + length]
+    return out
+
+
+def read_body(ncd):
+    """A content's sections as stored: {index: (kind, bytes, sha256)}."""
+    magic, count, raw_size, version, _, prefix = struct.unpack_from("<8sQQII32s", ncd, 0x4000)
+    assert (magic, version) == (b"NCDSECTN", 1) and prefix == hashlib.sha256(ncd[:0x4000]).digest()
+    at = 0x4040 + 64 * count
+    magic, version, kind, _, exponent, blocks, size = struct.unpack_from("<8sBBBBIQ", ncd, at)
+    assert (magic, version, kind) == (b"NCZBLOCK", 2, 1)
+    sizes = struct.unpack_from(f"<{blocks}I", ncd, at + 24)
+    at += 24 + 4 * blocks
+    body = b""
+    for i, stored in enumerate(sizes):
+        want = min(1 << exponent, size - (i << exponent))
+        block = ncd[at:at + stored]
+        body += block if stored == want else zstd.decompress(block)
+        at += stored
+    assert at == len(ncd) and len(body) == size
+    out = {}
+    for i in range(count):
+        offset, length, kind, index, _, sha = struct.unpack_from("<QQQII32s", ncd, 0x4040 + 64 * i)
+        assert offset % 0x200 == 0
+        out[index] = (kind, body[offset:offset + length], sha)
+    return raw_size, out
+
+
+def apply_patch(section, sections_of):
+    """The image a patch section gives, and how much of it is patch data."""
+    base_id, base_index, _, base_size, table, table_size, magic, version, count, _, data, data_size = \
+        struct.unpack_from("<16sIIQQQ4sIIIQQ", section)
+    assert (magic, version) == (b"BKTR", 1)
+    kind, base, _ = sections_of(base_id.hex())[base_index]
+    assert kind == 2 and len(base) == base_size
+    nodes = [section[table + n:table + n + 0x4000] for n in range(0, table_size, 0x4000)]
+    _, buckets, size = struct.unpack_from("<IIQ", nodes[0])
+    starts, entries = struct.unpack_from(f"<{buckets}Q", nodes[0], 16), []
+    for b, node in enumerate(nodes[1:]):
+        index, n, end = struct.unpack_from("<IIQ", node)
+        mine = [struct.unpack_from("<QQI", node, 16 + 20 * i) for i in range(n)]
+        assert index == b and mine[0][0] == starts[b] and end == (starts[b + 1] if b + 1 < buckets else size)
+        entries += mine
+    assert len(entries) == count and entries[0][0] == 0
+    image, patch = b"", section[data:data + data_size]
+    for (at, source, from_patch), end in zip(entries, [e[0] for e in entries[1:]] + [size]):
+        image += (patch if from_patch else base)[source:source + end - at]
+    assert len(image) == size
+    return image, data_size
+
+
+class Game:
+    """Writes an unpacked NSD. Contents are {ID: {index: bytes}}."""
+
+    def __init__(self, folder):
+        self.folder, self.contents, self.hashed, self.order = Path(folder), {}, [], []
+
+    def add(self, sections, size=0x9000):
+        raw = random.randbytes(size)
+        content = hashlib.sha256(raw).hexdigest()[:32]
+        self.contents[content] = sections
+        return content, raw
+
+    def write(self, name, raw, sections):
+        folder = self.folder / name
+        folder.mkdir(parents=True)
+        (folder / f"raw.{len(raw)}.bin").write_bytes(raw[:0x4000])
+        for index, data in sections.items():
+            (folder / f"{index}.{'pfs0' if data[:4] == b'PFS0' else 'romfs'}").write_bytes(data)
+
+    def record(self, kind, title, version, contents, base=0):
+        """contents: [(type, ID offset, sections)]"""
+        listed, lines, names = b"", [], []
+        for content_type, id_offset, sections in contents:
+            content, raw = self.add(sections)
+            if sections:
+                self.write(content, raw, sections)
+                names.append(content + ".ncd")
+            for index, data in (sections or {}).items():
+                lines.append((content_type, id_offset, index, len(data), hashlib.sha256(data).hexdigest()))
+            listed += bytes(32) + bytes.fromhex(content) + len(raw).to_bytes(5, "little") + bytes([1, content_type, id_offset])
+        extended = struct.pack("<QQ", base, 0)
+        cnmt = struct.pack("<QIBBHHHB", title, version, kind, 1, len(extended), len(contents), 0, 0).ljust(32, b"\0")
+        sections = {0: pfs0({"Record.cnmt": cnmt + extended + listed + bytes(32)})}
+        content, raw = self.add(sections, 0x1200)
+        self.write(content + ".cnmt", raw, sections)
+        self.order += [content + ".cnmt.ncd"] + sorted(names)
+        text = f"{title:016x} {version} {kind} 1\n" + "".join("%d %d %d %d %s\n" % line for line in sorted(lines))
+        self.hashed.append(hashlib.sha256(text.encode()).hexdigest())
+
+
+def edited(image):
+    """An update of an image: data moved, changed, added, dropped, and repeated."""
+    b = bytearray(image)
+    b[5000:5100] = random.randbytes(100)
+    b[200_000:200_000] = random.randbytes(12_345)
+    del b[700_001:760_000]
+    b += image[100_000:300_000]
+    return bytes(b)
+
+
+class Format(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        random.seed(7)
+        cls.temp = tempfile.TemporaryDirectory()
+        cls.dir = Path(cls.temp.name)
+        text = b"".join(b"%d the same words, " % i for i in range(30_000))
+        base = random.randbytes(900_000) + text + bytes(300_000) + random.randbytes(400_000)
+        addon = random.randbytes(600_000)
+        exefs = {"main": random.randbytes(70_000), "main.npdm": b"META" * 50, "sdk": text[:90_000]}
+        g = cls.game = Game(cls.dir / "loose")
+        g.record(APPLICATION, APP, 0, [(PROGRAM, 0, {0: pfs0({"main": b"old" * 999}), 1: base, 2: pfs0({"NintendoLogo.png": b"logo"})}),
+                                       (CONTROL, 0, {0: random.randbytes(3000)})])
+        g.record(PATCH, APP + 0x800, 65536, [(PROGRAM, 0, {0: pfs0(exefs), 1: edited(base)}),
+                                             (PROGRAM, 1, {0: pfs0(exefs), 1: random.randbytes(5000)}), (DELTA, 0, None)], APP)
+        g.record(ADDON, APP + 0x1001, 0, [(DATA, 0, {0: addon})], APP)
+        g.record(DATAPATCH, APP + 0x1801, 65536, [(DATA, 0, {0: edited(addon)})], APP + 0x1001)
+        cls.nsd = cls.dir / "game.nsd"
+        r = run("pack", cls.dir / "loose", cls.nsd, "-b", 14)
+        assert r.returncode == 0, r.stderr
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.temp.cleanup()
+
+    def test_second_reader(self):
+        entries = read_pfs0(self.nsd.read_bytes())
+        patches = []
+        want = {k: v for k, v in self.game.contents.items() if v}
+        self.assertEqual({n.split(".")[0] for n in entries}, set(want))
+        for name, ncd in entries.items():
+            content = name.split(".")[0]
+            raw_size, sections = read_body(ncd)
+            self.assertEqual(set(sections), set(want[content]))
+            for index, (kind, data, sha) in sections.items():
+                if kind == 3:
+                    data, new = apply_patch(data, lambda i: read_body(entries[i + ".ncd"])[1])
+                    patches.append(new)
+                self.assertEqual(data, want[content][index])
+                self.assertEqual(hashlib.sha256(data).digest(), sha)
+        # Only what was added, and what is around the edits, has to be patch data.
+        self.assertEqual(len(patches), 2)
+        self.assertLess(max(patches), 13_000)
+
+    def test_order(self):
+        # The game's records were written in the order a file has them.
+        self.assertEqual(list(read_pfs0(self.nsd.read_bytes())), self.game.order)
+
+    def test_round_trip(self):
+        self.assertEqual(run("verify", self.nsd).returncode, 0)
+        out, again = self.dir / "out", self.dir / "again.nsd"
+        self.assertEqual(run("extract", self.nsd, out).stderr, "")
+        a = {p.relative_to(out): p for p in out.rglob("*") if p.is_file()}
+        b = {p.relative_to(self.dir / "loose"): p for p in (self.dir / "loose").rglob("*") if p.is_file()}
+        self.assertEqual(set(a), set(b))
+        self.assertTrue(all(filecmp.cmp(a[k], b[k], False) for k in a))
+        run("pack", out, again, "-b", 14, "-t", 1)
+        self.assertEqual(self.nsd.read_bytes(), again.read_bytes())
+
+    def test_same_bytes_everywhere(self):
+        # What every writer has to give for this game with the default settings, on any system.
+        out = self.dir / "default.nsd"
+        self.assertEqual(run("pack", self.dir / "loose", out).returncode, 0)
+        self.assertEqual(hashlib.sha256(out.read_bytes()).hexdigest(), "1f6eb8b6fb8cca4f012626f0ecfd7e41728b2a35e8bb13013c2b3d36309bf8dd")
+
+    def test_dump_hashes(self):
+        r = run("hash", self.nsd)
+        self.assertEqual(sorted(line.split()[0] for line in r.stdout.splitlines()), sorted(self.game.hashed))
+
+    def test_compare(self):
+        # The same base, with and without its update, in blocks of another size.
+        sections = {}
+        for kind in "same", "other":
+            state = random.getstate()
+            random.seed(3)
+            g = Game(self.dir / kind)
+            image, exefs = random.randbytes(9000), pfs0({"main": random.randbytes(500)})
+            g.record(APPLICATION, APP, 0, [(PROGRAM, 0, {0: exefs, 1: image})])
+            if kind == "other":
+                g.record(PATCH, APP + 0x800, 1, [(PROGRAM, 0, {0: exefs, 1: edited(image * 200)})], APP)
+            random.setstate(state)
+            sections[kind] = self.dir / f"{kind}.nsd"
+            self.assertEqual(run("pack", g.folder, sections[kind], "-b", 14 if kind == "same" else 16).returncode, 0)
+        r = run("compare", sections["same"], sections["other"])
+        self.assertEqual((r.returncode, [line.split()[0] for line in r.stdout.splitlines()]), (0, ["the", "only"]))
+
+        changed = Game(self.dir / "changed")
+        changed.record(APPLICATION, APP, 0, [(PROGRAM, 0, {0: exefs, 1: image[:-1] + b"?"})])
+        run("pack", changed.folder, self.dir / "changed.nsd")
+        r = run("compare", sections["same"], self.dir / "changed.nsd")
+        self.assertEqual((r.returncode, r.stdout.count("DIFFERENT"), r.stdout.count("the same")), (1, 1, 0))
+
+    def test_missing_content(self):
+        for skip in sorted(p.name for p in (self.dir / "loose").iterdir()):
+            with tempfile.TemporaryDirectory() as t:
+                for p in (self.dir / "loose").iterdir():
+                    if p.name != skip:
+                        shutil.copytree(p, Path(t) / p.name)
+                out = self.dir / "short.nsd"
+                self.assertEqual(run("pack", t, out).returncode, 1, skip)
+                self.assertFalse(out.exists())
+
+    def test_added_bytes(self):
+        # verify finds bytes that belong to nothing, which no hash covers.
+        whole = self.dir / "clean.nsd"
+        self.assertEqual(run("pack", self.dir / "loose", whole).returncode, 0)
+        good = whole.read_bytes()
+        count, names = struct.unpack_from("<II", good, 4)
+        data = 16 + 24 * count + names
+
+        def verify(b):
+            (self.dir / "changed.nsd").write_bytes(b)
+            return run("verify", self.dir / "changed.nsd").returncode
+
+        def poke(at):
+            self.assertEqual(good[at], 0)
+            return good[:at] + b"\1" + good[at + 1:]
+
+        self.assertEqual(verify(good), 0)
+        self.assertEqual(verify(good + bytes(32)), 0)
+        self.assertEqual(verify(good + b"hello"), 1)
+        moved = bytearray(good[:data])
+        for i in range(count):
+            struct.pack_into("<Q", moved, 16 + 24 * i, struct.unpack_from("<Q", good, 16 + 24 * i)[0] + 16)
+        self.assertEqual(verify(bytes(moved) + bytes(16) + good[data:]), 0)
+        self.assertEqual(verify(bytes(moved) + b"x" * 16 + good[data:]), 1)
+        sections = struct.unpack_from("<Q", good, data + 0x4008)[0]
+        for at in (12, 16 + 20, data - 1, data + 0x401C, data + 0x405C, data + 0x4040 + 0x40 * sections + 10):
+            self.assertEqual(verify(poke(at)), 1, hex(at))
+
+    def test_one_application(self):
+        with tempfile.TemporaryDirectory() as t:
+            shutil.copytree(self.dir / "loose", Path(t) / "two")
+            Game(Path(t) / "two").record(APPLICATION, APP + 0x2000, 0, [(PROGRAM, 0, {0: pfs0({"main": b"other", "main.npdm": b"x"})})])
+            self.assertEqual(run("pack", Path(t) / "two", Path(t) / "two.nsd").returncode, 1)
+
+    def test_unpacked_folder(self):
+        # A section's folder is the same as its .pfs0, and anything the layout doesn't have is refused.
+        def change(name, ok, edit):
+            with tempfile.TemporaryDirectory() as t:
+                folder, out = Path(t) / "loose", Path(t) / "out.nsd"
+                shutil.copytree(self.dir / "loose", folder)
+                edit(next(p for p in sorted(folder.iterdir()) if (p / "0.pfs0").exists() and p.suffix != ".cnmt"))
+                self.assertEqual(run("pack", folder, out).returncode, 0 if ok else 1, name)
+                return out.read_bytes() if ok else None
+
+        def as_folder(p):
+            files = read_pfs0((p / "0.pfs0").read_bytes())
+            (p / "0.pfs0").unlink()
+            (p / "0").mkdir()
+            for name, data in files.items():
+                (p / "0" / name).write_bytes(data)
+
+        def empty_folder(p):
+            (p / "0.pfs0").unlink()
+            (p / "0").mkdir()
+
+        self.assertEqual(change("nothing", True, lambda p: None), change("folder", True, as_folder))
+        change("dot file", True, lambda p: (p / ".DS_Store").write_bytes(b"x"))
+        change("empty folder", False, empty_folder)
+        change("twice", False, lambda p: shutil.copy(p / "0.pfs0", p / "00.pfs0"))
+        change("second raw", False, lambda p: shutil.copy(next(p.glob("raw.*")), p / "raw.1.bin"))
+        change("stray file", False, lambda p: (p / "notes.txt").write_bytes(b"x"))
+        change("leading zero", False, lambda p: (p / "0.pfs0").rename(p / "00.pfs0"))
+
+    def test_program_needs_its_code(self):
+        with tempfile.TemporaryDirectory() as t:
+            Game(t).record(APPLICATION, APP, 0, [(PROGRAM, 0, {1: random.randbytes(5000)})])
+            self.assertIn("has no code", run("pack", t, self.dir / "codeless.nsd").stderr)
+
+    def test_damage(self):
+        good = self.nsd.read_bytes()
+        bad = self.dir / "bad.nsd"
+        tables = [m.start() for m in re.finditer(b"NCDSECTN", good)]
+        for at in random.sample(range(len(good)), 150) + list(range(0, 0x400, 7)):
+            data = bytearray(good)
+            data[at] ^= 0x41
+            bad.write_bytes(data)
+            r = run("verify", bad)
+            self.assertIn(r.returncode, (0, 1), f"byte {at:#x}")  # it never crashes
+            if r.returncode == 0:
+                # Nothing vouches for the reserved fields.
+                quiet = at < tables[0] - 0x4000 or any(t <= at < t + 0x40 + 0x40 * 3 for t in tables)
+                self.assertTrue(quiet, f"byte {at:#x} changed unnoticed")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,45 @@
+name: nsdtool
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: macos-arm64, os: macos-latest}
+          - {name: linux-x86_64, os: ubuntu-latest}
+          - {name: linux-arm64, os: ubuntu-24.04-arm}
+          - {name: windows-x86_64, os: windows-latest}
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev
+      - if: runner.os != 'Windows'
+        run: make -j4
+
+      - if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          install: make mingw-w64-ucrt-x86_64-gcc
+      - if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: make -j4 CC=gcc
+
+      - run: python tests/test_format.py
+      - uses: actions/upload-artifact@v7
+        with:
+          name: nsdtool-${{ matrix.name }}
+          path: build/nsdtool${{ runner.os == 'Windows' && '.exe' || '' }}
+          if-no-files-found: error
