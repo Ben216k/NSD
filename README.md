@@ -31,7 +31,7 @@ Basically: NSD contains everything, is faster and easier to play from, and is mo
 
 ### `nsd-dump`
 
-Basic game dump tool homebrew app. Launch nsd-dump over the game you intend to dump. It does some validation, calculates the deltas, and writes the resulting full `.nsd` game dump to the SD card in `sdmc:/switch/nsd-dump/`. It must be run with any game mods off, it should catch that ahead of time (kaiHEN attach module and plugins are automatically excluded). 
+Basic game dump tool homebrew app. Launch nsd-dump over the game you intend to dump. It does some validation, calculates the deltas, and writes the resulting full `.nsd` game dump to the SD card in `sdmc:/switch/nsd-dump/`. If you press X instead of A, you can dump to an exFAT external drive. It must be run with any game mods off, it should catch that ahead of time (kaiHEN attach module and plugins are automatically excluded). 
 
 It should be relatively quick. Donkey Kong Bananza (9.5 GB) took 3 minutes and Mario Kart World (23.4 GB) took about 7 minutes. Both of those were from their digital installs. I don't have a Switch 2 cartridge to test, but I do know Switch 1 cartridges are a fair amount slower than they would be digitally.  It will also be slower if you have a non-express card, please buy an express card.
 
@@ -96,10 +96,12 @@ Library for tools that need to read and write NSD files to ease adding support. 
 
 ## License
 
-NSD is licensed under the MIT License ([LICENSE](LICENSE)), with the exemption below. `third_party/zstd` has [its own license](third_party/zstd/LICENSE).
+NSD is licensed under the MIT License ([LICENSE](LICENSE)), with the exemption below.
 
 Exemptions:
 - [Nintendo](https://github.com/Nintendo) is exempt from MIT licensing and may (at its option) instead license any source code authored for NSD under the Zero-Clause BSD license.
+
+Third Party Licenses: [zstd](third_party/zstd/LICENSE), [FatFs](third_party/fatfs/LICENSE).
 
 This repository does not endorse or tolerate piracy of any kind. Sharing or distributing copyrighted software content, like NSD files are designed to hold, is illegal. NSD is intended solely for personal game archives.
 
