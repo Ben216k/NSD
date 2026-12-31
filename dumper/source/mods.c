@@ -64,6 +64,13 @@ void modFolder(u64 program) {
     }
 }
 
+bool codeInfoReplaced(u64 program) {
+    char path[128];
+    struct stat st;
+    snprintf(path, sizeof path, "sdmc:/kaihen/contents/%016llx/code_verification.bin", (unsigned long long)(program & ~0xFFFULL));
+    return !stat(path, &st);
+}
+
 // Whether a patch file's name is this build ID. The name can leave out trailing zero bytes.
 static bool namesBuild(const char *name, const char id[65]) {
     const char *dot = strrchr(name, '.');

@@ -24,6 +24,7 @@ typedef struct {
     uint8_t type, id_offset, attributes;
     uint8_t sections;   // a bit for each section it was found to have
     uint8_t build[32];  // its main module's build ID
+    uint8_t *code_info;  // of a program, or NULL if the console has none for it
 } Content;
 
 extern Record g_records[MAX_RECORDS];
@@ -55,6 +56,12 @@ bool findContents(void);
 // Opens one content. If it can't be read, problem says why.
 bool contentOpen(const Content *c, Opened *out, char problem[128]);
 void contentClose(Opened *o);
+// For more than one game: the applications that are installed, forgetting what was found of the last one, and reading only the code
+// info of a program, which doesn't have to be of the running game.
+uint32_t findApplications(u64 *ids, uint32_t most);
+void contentsForget(void);
+typedef enum { CodeInfo_Read, CodeInfo_NotNeeded, CodeInfo_Failed } CodeInfoResult;
+CodeInfoResult codeInfoRead(Content *c, char problem[128]);
 // Whether a content's raw bytes are the ones its ID was made from. It reads all of them.
 bool contentOriginal(const Content *c);
 // Whether a record is an update, but not the one the game runs with. A cartridge can have one of its own.
@@ -73,6 +80,8 @@ void modRunning(void);
 bool modIsRunning(void);
 bool modLayout(const NsdSource *romfs);  // whether kaiHEN put a mod's files in it
 void modFolder(u64 program);
+// Whether kaiHEN gives a program's code info from a file, which an installer took from another game.
+bool codeInfoReplaced(u64 program);
 void modPatches(const char *module, const u8 build_id[32]);
 // Whether a subsdk is one that kaiHEN adds to every game.
 bool addedByKaihen(const void *data, size_t size);

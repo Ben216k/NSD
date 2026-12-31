@@ -116,6 +116,8 @@ typedef struct {
     char name[48];
     NcdInput input;
     NsdRecord record;
+    bool has_code_info;
+    uint8_t code_info[NSD_CODE_INFO_SIZE];
 } Loose;
 
 static bool looseFolder(const char *path, NcdInput *in, uint32_t index) {
@@ -172,6 +174,12 @@ static bool looseContent(const char *folder, const char *name, Loose *out) {
             raw = true;
             continue;
         }
+        if (!strcmp(e->d_name, "codeinfo.bin")) {
+            ok = openFile(file, &source);
+            if (ok && (source.size != NSD_CODE_INFO_SIZE || nsdRead(&source, 0, out->code_info, NSD_CODE_INFO_SIZE))) ok = !complain(file, "has the wrong size");
+            out->has_code_info = true;
+            continue;
+        }
         const unsigned long index = strtoul(e->d_name, &end, 10);
         const bool romfs = !strcmp(end, ".romfs");
         char digits[24];
@@ -191,6 +199,7 @@ static bool looseContent(const char *folder, const char *name, Loose *out) {
     if (ok && (!raw || !out->input.section_count)) ok = !complain(path, raw ? "has no sections" : "has no raw.<size>.bin");
     if (!ok) return false;
     qsort(out->input.sections, out->input.section_count, sizeof *out->input.sections, byIndex);
+    if (out->has_code_info && nsdCodeInfoCheck(&out->input.sections[0].image, out->code_info)) return complain(path, "has a codeinfo.bin that isn't of its code"), false;
     if (out->meta && nsdRecordRead(&out->input.sections[0].image, &out->record)) return complain(path, "doesn't hold a content record"), false;
     return true;
 }
@@ -222,7 +231,7 @@ static int pack(const char *folder, const char *to, unsigned exponent, int level
     DIR *dir = opendir(folder);
     if (!dir) return complain(folder, strerror(errno));
     Loose *list = NULL;
-    uint32_t count = 0, records = 0;
+    uint32_t count = 0, records = 0, infos = 0;
     for (struct dirent *e; (e = readdir(dir));) {
         if (e->d_name[0] == '.') continue;
         list = realloc(list, (count + 1) * sizeof *list);
@@ -233,6 +242,7 @@ static int pack(const char *folder, const char *to, unsigned exponent, int level
         snprintf(l->name, sizeof l->name, "%s.ncd", e->d_name);
         if (!looseContent(folder, e->d_name, l)) return 1;
         records += l->meta;
+        infos += l->has_code_info;
     }
     closedir(dir);
     if (!records) return complain(folder, "has no content record");
@@ -268,14 +278,22 @@ static int pack(const char *folder, const char *to, unsigned exponent, int level
     snprintf(partial, sizeof partial, "%s.partial", to);
     const int fd = open(partial, O_RDWR | O_CREAT | O_TRUNC | O_BINARY, 0644);
     if (fd < 0) return complain(partial, strerror(errno));
-    const char **names = malloc(count * sizeof *names);
+    const char **names = malloc((count + infos) * sizeof *names);
     for (uint32_t i = 0; i < count; i++) names[i] = list[i].name;
+    for (uint32_t i = 0, at = count; i < count; i++) {
+        if (!list[i].has_code_info) continue;
+        char *name = malloc(48);
+        snprintf(name, 48, "%.32s.codeinfo", list[i].name);
+        names[at++] = name;
+    }
     NsdWriter w;
-    int rc = nsdWriterOpen(&w, (NsdSink){fileWrite, (void *)(intptr_t)fd}, names, count, exponent, level, threads);
+    int rc = nsdWriterOpen(&w, (NsdSink){fileWrite, (void *)(intptr_t)fd}, names, count + infos, exponent, level, threads);
     for (uint32_t i = 0; !rc && i < count; i++) {
         fprintf(stderr, "[%u/%u] %s\n", i + 1, count, list[i].name);
         rc = nsdWriterAdd(&w, &list[i].input);
     }
+    for (uint32_t i = 0; !rc && i < count; i++)
+        if (list[i].has_code_info) rc = nsdWriterAddCodeInfo(&w, list[i].code_info);
     if (!rc) rc = nsdWriterClose(&w);
     if (close(fd) && !rc) rc = NSD_IO;
 
@@ -323,6 +341,7 @@ static int info(const Nsd *nsd) {
                 }
                 printf("\n");
             }
+            if (e->has_code_info) printf("    code info\n");
         }
     }
     return 0;
@@ -350,6 +369,10 @@ static int verify(const Nsd *nsd) {
         uint8_t raw_sha256[32];
         if (nsdHash(&prefix, raw_sha256) || memcmp(raw_sha256, e->ncd.prefix_sha256, 32)) {
             printf("%s BAD: its raw prefix is damaged\n", id);
+            bad++;
+        }
+        if (e->has_code_info && nsdCodeInfoCheck(&e->ncd.sections[0].image, e->code_info)) {
+            printf("%s BAD: its code info is damaged\n", id);
             bad++;
         }
         if (!ncdIsClean(&e->ncd)) {
@@ -522,6 +545,9 @@ static int extract(const Nsd *nsd, const char *folder) {
         const NsdSource raw = nsdSlice(&slice, e->ncd.source, 0, e->ncd.raw_size < NSD_PREFIX_SIZE ? e->ncd.raw_size : NSD_PREFIX_SIZE);
         snprintf(file, sizeof file, "%s/raw.%llu.bin", path, (unsigned long long)e->ncd.raw_size);
         if (!copyOut(file, &raw)) return 1;
+        snprintf(file, sizeof file, "%s/codeinfo.bin", path);
+        const NsdSource info = {textRead, (void *)(uintptr_t)e->code_info, NSD_CODE_INFO_SIZE};
+        if (e->has_code_info && !copyOut(file, &info)) return 1;
         for (uint32_t s = 0; s < e->ncd.section_count; s++) {
             const NcdSection *section = &e->ncd.sections[s];
             snprintf(file, sizeof file, "%s/%u.%s", path, section->index,
@@ -530,6 +556,106 @@ static int extract(const Nsd *nsd, const char *folder) {
         }
     }
     return 0;
+}
+
+// legacy add-sig -----------------------------------------------------------------------------------------------------
+
+// A signature file is this, and then a content ID and its code info for each program. nsd-sigs writes it.
+#define SIGNATURES "NSDSIGS1"
+#define SIGNATURE_SIZE (16 + NSD_CODE_INFO_SIZE)
+
+static int addSignatures(const uint8_t *list, size_t count, const char *path) {
+    Nsd nsd;
+    NsdSource source;
+    char problem[256];
+    if (!openFile(path, &source)) return 1;
+    if (nsdOpen(&nsd, source, problem)) {
+        close((int)(intptr_t)source.ctx);
+        return complain(path, problem);
+    }
+    const uint32_t all = nsd.pfs0.count, contents = nsd.count;
+    uint32_t at = 0, total = 0;  // at counts contents, which keep their order, and total code infos
+    const char **names = calloc(2 * (size_t)all, sizeof *names);
+    uint32_t *from = calloc(all, sizeof *from);
+    const uint8_t **infos = calloc(all, sizeof *infos);
+    char(*texts)[48] = calloc(all, sizeof *texts);
+    uint32_t added = 0, missing = 0;
+    int rc = names && from && infos && texts ? NSD_OK : NSD_MEMORY;
+    printf("%s\n", path);
+    for (uint32_t i = 0; !rc && i < all; i++) {
+        NsdId id;
+        const char *name = nsd.pfs0.files[i].name;
+        if (!strcmp(name + 32, ".codeinfo")) continue;
+        names[at] = name;
+        from[at++] = i;
+        const NsdEntry *e = nsdIdParse(name, &id) ? nsdFind(&nsd, &id) : NULL;
+        if (!e || e->meta || e->content->type != NsdContent_Program) continue;
+        const NsdRecord *of = NULL;
+        for (uint32_t r = 0; r < nsd.record_count; r++)
+            for (uint32_t c = 0; !of && c < nsd.records[r].count; c++)
+                if (!memcmp(&nsd.records[r].contents[c].id, &id, sizeof id)) of = &nsd.records[r];
+        const uint8_t *info = NULL;
+        for (size_t k = 0; !info && k < count; k++)
+            if (!memcmp(list + k * SIGNATURE_SIZE, &id, sizeof id)) info = list + k * SIGNATURE_SIZE + 16;
+        const char *what = "added";
+        if (e->has_code_info) what = "already there", info = e->code_info;
+        else if (!info) what = "not in the signature file", missing++;
+        else if (nsdCodeInfoCheck(&e->ncd.sections[0].image, info)) what = "in the signature file, but damaged", info = NULL, missing++;
+        else added++;
+        if (info) snprintf(texts[total], sizeof *texts, "%.32s.codeinfo", name), infos[total++] = info;
+        printf("  %s v%u, program %u: %s\n", recordType(of->type), of->version, e->content->id_offset, what);
+    }
+    char partial[PATH];
+    snprintf(partial, sizeof partial, "%s.partial", path);
+    bool finished = false;
+    if (!rc && added) {
+        for (uint32_t i = 0; i < total; i++) names[contents + i] = texts[i];
+        const int fd = open(partial, O_RDWR | O_CREAT | O_TRUNC | O_BINARY, 0644);
+        NsdWriter w;
+        rc = fd < 0 ? NSD_IO : nsdWriterOpen(&w, (NsdSink){fileWrite, (void *)(intptr_t)fd}, names, contents + total, NSD_DEFAULT_EXPONENT, NSD_DEFAULT_LEVEL, 1);
+        if (!rc) {
+            for (uint32_t i = 0; !rc && i < contents; i++) {
+                NsdSlice slice;
+                const NsdSource entry = nsdSlice(&slice, source, nsd.pfs0.files[from[i]].offset, nsd.pfs0.files[from[i]].size);
+                rc = nsdWriterCopy(&w, &entry);
+            }
+            for (uint32_t i = 0; !rc && i < total; i++) rc = nsdWriterAddCodeInfo(&w, infos[i]);
+            if (!rc) rc = nsdWriterClose(&w);
+            nsdWriterFree(&w);
+        }
+        if (fd >= 0 && close(fd) && !rc) rc = NSD_IO;
+        Nsd again;
+        NsdSource made;
+        if (!rc && openFile(partial, &made)) {
+            finished = !nsdOpen(&again, made, problem);
+            if (finished) nsdClose(&again);
+            close((int)(intptr_t)made.ctx);
+        }
+    }
+    nsdClose(&nsd);
+    close((int)(intptr_t)source.ctx);
+    if (finished) finished = !rename(partial, path);
+    if (added && !finished) unlink(partial);
+    free(names);
+    free(from);
+    free(infos);
+    free(texts);
+    if (rc || (added && !finished)) return complain(path, rc ? nsdError(rc) : "couldn't be replaced");
+    return missing != 0;
+}
+
+static int addSig(const char *signatures, char **paths, int count) {
+    NsdSource source;
+    if (!openFile(signatures, &source)) return 1;
+    const size_t head = strlen(SIGNATURES), size = (size_t)source.size;
+    uint8_t *data = source.size < 64u << 20 ? malloc(size + 1) : NULL;
+    if (!data || size < head || (size - head) % SIGNATURE_SIZE || nsdRead(&source, 0, data, size) || memcmp(data, SIGNATURES, head))
+        return complain(signatures, "isn't a signature file from nsd-sigs");
+    close((int)(intptr_t)source.ctx);
+    int bad = 0;
+    for (int i = 0; i < count; i++) bad |= addSignatures(data + head, (size - head) / SIGNATURE_SIZE, paths[i]);
+    free(data);
+    return bad;
 }
 
 static int help(FILE *to) {
@@ -542,6 +668,9 @@ static int help(FILE *to) {
           "  compare <file.nsd> <file.nsd>   Show where two dumps of a game differ\n"
           "  extract <file.nsd> <folder>     Unpack it into a new folder\n"
           "  pack <folder> <file.nsd>        Make an NSD from an unpacked folder\n"
+          "\n"
+          "  legacy add-sig <signatures.bin> <file.nsd>...\n"
+          "                                  Add code signatures from nsd-sigs to dumps made before 1.1.0\n"
           "\n"
           "Options for hash:\n"
           "  -v           Also print the text each hash is made from\n"
@@ -591,6 +720,10 @@ int main(int argc, char **argv) {
     if (!argc) return help(stderr);
     if (!strcmp(argv[0], "help")) return help(stdout);
     if (argc == 3 && !strcmp(argv[0], "pack")) return pack(argv[1], argv[2], (unsigned)exponent, level, threads, patches);
+    if (!strcmp(argv[0], "legacy")) {
+        if (argc < 4 || strcmp(argv[1], "add-sig")) return misused("legacy", "takes add-sig, a signature file and one or more NSDs");
+        return addSig(argv[2], argv + 3, argc - 3);
+    }
     const char *verb = argv[0], *only = NULL;
     if (argc == 3 && !strcmp(verb, "files")) only = argv[--argc];
     const bool one = !strcmp(verb, "info") || !strcmp(verb, "verify") || !strcmp(verb, "hash") || !strcmp(verb, "files");

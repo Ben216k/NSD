@@ -180,6 +180,34 @@ void nsdWriterFree(NsdWriter *w) {
     memset(w, 0, sizeof *w);
 }
 
+int nsdWriterAddCodeInfo(NsdWriter *w, const uint8_t info[NSD_CODE_INFO_SIZE]) {
+    if (w->done == w->count || !strstr(w->names + w->name_offsets[w->done], ".codeinfo")) return NSD_INPUT;
+    const int rc = put(w, w->data + w->at, info, NSD_CODE_INFO_SIZE);
+    if (rc) return rc;
+    w->offsets[w->done] = w->at;
+    w->sizes[w->done++] = NSD_CODE_INFO_SIZE;
+    w->at += NSD_CODE_INFO_SIZE;
+    return NSD_OK;
+}
+
+int nsdWriterCopy(NsdWriter *w, const NsdSource *entry) {
+    if (w->done == w->count || !entry->size) return NSD_INPUT;
+    const size_t room = 4u << 20;
+    uint8_t *buffer = malloc(room);
+    int rc = buffer ? NSD_OK : NSD_MEMORY;
+    for (uint64_t at = 0; !rc && at < entry->size;) {
+        const size_t n = entry->size - at < room ? (size_t)(entry->size - at) : room;
+        rc = nsdRead(entry, at, buffer, n) ? NSD_IO : put(w, w->data + w->at + at, buffer, n);
+        at += n;
+    }
+    free(buffer);
+    if (rc) return rc;
+    w->offsets[w->done] = w->at;
+    w->sizes[w->done++] = entry->size;
+    w->at += entry->size;
+    return NSD_OK;
+}
+
 int nsdWriterClose(NsdWriter *w) {
     if (w->done != w->count) return NSD_INPUT;
     uint8_t *header = calloc(1, w->data);

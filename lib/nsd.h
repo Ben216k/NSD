@@ -104,6 +104,14 @@ typedef struct {
 int nsdPfs0Build(const char *const *names, const NsdSource *files, uint32_t count, NsdPfs0Builder *out);
 void nsdPfs0BuilderFree(NsdPfs0Builder *builder);
 
+// Code infos ---------------------------------------------------------------------------------------------------------
+
+// What the console checks a program's code with: the signature of its NCA header (0x180), the hash that signs (0x20), and 1 (4).
+#define NSD_CODE_INFO_SIZE 0x1A4
+
+// Whether it is signed by the key in this ExeFS's main.npdm. NSD_DAMAGED if not.
+int nsdCodeInfoCheck(const NsdSource *exefs, const uint8_t info[NSD_CODE_INFO_SIZE]);
+
 // Writing ------------------------------------------------------------------------------------------------------------
 
 typedef enum { NsdKind_Pfs0 = 1, NsdKind_RomFs = 2, NsdKind_Patch = 3 } NsdKind;
@@ -152,6 +160,10 @@ typedef struct {
 // names are the entries' names, in the order they will be added.
 int nsdWriterOpen(NsdWriter *w, NsdSink sink, const char *const *names, uint32_t count, unsigned exponent, int level, int threads);
 int nsdWriterAdd(NsdWriter *w, const NcdInput *input);
+// The same for an entry whose name ends with .codeinfo. Those come after all contents.
+int nsdWriterAddCodeInfo(NsdWriter *w, const uint8_t info[NSD_CODE_INFO_SIZE]);
+// Adds an entry of another NSD as it is.
+int nsdWriterCopy(NsdWriter *w, const NsdSource *entry);
 // Writes the container's header, so the file isn't an NSD until this succeeds.
 int nsdWriterClose(NsdWriter *w);
 void nsdWriterFree(NsdWriter *w);
@@ -264,6 +276,8 @@ typedef struct {
     NsdSlice slice;
     Ncd ncd;
     const NsdContent *content;  // from the record that lists it, or NULL for a Meta content
+    bool has_code_info;         // for a Program
+    uint8_t code_info[NSD_CODE_INFO_SIZE];
 } NsdEntry;
 
 typedef struct {

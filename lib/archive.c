@@ -86,6 +86,23 @@ static int link(Nsd *nsd, char problem[256]) {
 
 static int inOrder(const void *a, const void *b) { return nsdRecordOrder(a, b); }
 
+static bool isCodeInfo(const char *name) { return strlen(name) == 41 && !strcmp(name + 32, ".codeinfo"); }
+
+static int readCodeInfos(Nsd *nsd, char problem[256]) {
+    for (uint32_t i = 0; i < nsd->pfs0.count; i++) {
+        const NsdFile *f = &nsd->pfs0.files[i];
+        if (!isCodeInfo(f->name)) continue;
+        NsdId id;
+        NsdEntry *e = nsdIdParse(f->name, &id) ? nsdFind(nsd, &id) : NULL;
+        if (!e || !e->content || e->content->type != NsdContent_Program) return fail(problem, NSD_DAMAGED, "%s isn't of a program", f->name);
+        if (e->has_code_info) return fail(problem, NSD_DAMAGED, "%s is here twice", f->name);
+        if (f->size != NSD_CODE_INFO_SIZE) return fail(problem, NSD_DAMAGED, "%s has the wrong size", f->name);
+        if (nsdRead(&nsd->source, f->offset, e->code_info, NSD_CODE_INFO_SIZE)) return fail(problem, NSD_IO, "%s can't be read", f->name);
+        e->has_code_info = true;
+    }
+    return NSD_OK;
+}
+
 int nsdOpen(Nsd *nsd, NsdSource source, char problem[256]) {
     memset(nsd, 0, sizeof *nsd);
     problem[0] = 0;
@@ -93,13 +110,15 @@ int nsdOpen(Nsd *nsd, NsdSource source, char problem[256]) {
     char text[33];
     int rc = nsdPfs0Open(&source, &nsd->pfs0);
     if (rc) return fail(problem, rc, "the container can't be read: %s", nsdError(rc));
-    const uint32_t count = nsd->pfs0.count;
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < nsd->pfs0.count; i++) count += !isCodeInfo(nsd->pfs0.files[i].name);
     nsd->entries = calloc((size_t)count + 1, sizeof *nsd->entries);
     nsd->records = calloc((size_t)count + 1, sizeof *nsd->records);
     if (!nsd->entries || !nsd->records) rc = fail(problem, NSD_MEMORY, "out of memory");
-    for (uint32_t i = 0; !rc && i < count; i++) {
+    for (uint32_t i = 0, at = 0; !rc && i < nsd->pfs0.count; i++) {
         const NsdFile *f = &nsd->pfs0.files[i];
-        NsdEntry *e = &nsd->entries[i];
+        if (isCodeInfo(f->name)) continue;
+        NsdEntry *e = &nsd->entries[at++];
         const size_t n = strlen(f->name);
         e->meta = n == 41 && !strcmp(f->name + 32, ".cnmt.ncd");
         if ((!e->meta && (n != 36 || strcmp(f->name + 32, ".ncd"))) || !nsdIdParse(f->name, &e->id))
@@ -150,6 +169,7 @@ int nsdOpen(Nsd *nsd, NsdSource source, char problem[256]) {
         nsdIdText(&nsd->entries[i].id, text);
         if (!nsd->entries[i].meta && !nsd->entries[i].content) rc = fail(problem, NSD_DAMAGED, "%s isn't listed by any record", text);
     }
+    if (!rc) rc = readCodeInfos(nsd, problem);
     if (!rc) rc = link(nsd, problem);
     if (rc) nsdClose(nsd);
     return rc;

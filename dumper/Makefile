@@ -41,7 +41,7 @@ include $(DEVKITPRO)/libounce/switch2_rules
 TARGET		:=	nsd-dump
 APP_TITLE	:=	nsd-dump
 APP_AUTHOR	:=	Ben216k
-APP_VERSION	:=	1.0.0
+APP_VERSION	:=	1.1.0
 BUILD		:=	build
 SOURCES		:=	source
 DATA		:=	data
@@ -86,11 +86,12 @@ export TOPDIR	:=	$(CURDIR)
 export VPATH	:=	$(foreach dir,$(SOURCES),$(CURDIR)/$(dir)) \
 			$(foreach dir,$(DATA),$(CURDIR)/$(dir)) \
 			$(CURDIR)/../lib \
+			$(CURDIR)/../third_party/fatfs \
 			$(foreach dir,common compress decompress,$(CURDIR)/../third_party/zstd/$(dir))
 
 export DEPSDIR	:=	$(CURDIR)/$(BUILD)
 
-CFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.c))) archive.c match.c nsd.c romfs.c source.c \
+CFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.c))) archive.c code_info.c match.c nsd.c romfs.c source.c ff.c ffunicode.c \
 			$(notdir $(wildcard ../third_party/zstd/*/*.c))
 CPPFILES	:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.cpp)))
 SFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.s)))

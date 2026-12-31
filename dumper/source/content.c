@@ -12,6 +12,8 @@
 #define MAX_INFOS 128
 #define VALUE(rc) ((rc) & 0x3FFFFF)
 #define NO_KEY 0x7D802u      // FS has no key for the content
+#define NOT_LOCATED 0x408u   // lr has no path for the program
+#define NO_CODE 0x244802u    // a base with holes has none
 #define NO_SECTION 0x7D202u  // the content doesn't have that section
 
 // The file system types FS takes. libnx has no name for 1.
@@ -376,6 +378,20 @@ static bool sharesProgram(const Content *c) {
     return false;
 }
 
+// Keeps a program's code info if it is of this code.
+static void keepCodeInfo(Content *c, const NsdSource *exefs, FsCodeInfo *info) {
+    _Static_assert(sizeof *info == NSD_CODE_INFO_SIZE, "a code info");
+    if (c->code_info) return;
+    const char *why = !info->is_signed ? "it isn't signed" : codeInfoReplaced(c->program) ? "it is another game's" : NULL;
+    memset(info->reserved, 0, sizeof info->reserved);
+    if (!why && nsdCodeInfoCheck(exefs, (const uint8_t *)info)) {
+        memset(info->signature + 0x100, 0, 0x80);  // a 2048-bit one doesn't use this part
+        if (nsdCodeInfoCheck(exefs, (const uint8_t *)info)) why = "it isn't of this code";
+    }
+    if (!why && (c->code_info = malloc(sizeof *info))) memcpy(c->code_info, info, sizeof *info);
+    say("    code info: %s\n", why ? why : c->code_info ? "signed" : "out of memory");
+}
+
 static bool addCode(Opened *o, const Content *c, char problem[128]) {
     // An update runs from where its base is, which can be a cartridge while the update is on the console.
     const NcmStorageId storage = g_records[applicationRecord()].storage;
@@ -383,14 +399,90 @@ static bool addCode(Opened *o, const Content *c, char problem[128]) {
     Location l;
     Result rc = locate ? locationUse(&l, c->program, c) : 0;
     if (R_FAILED(rc)) return snprintf(problem, 128, "its code can't be located (%08X)", rc), false;
-    FsCodeInfo info;
+    FsCodeInfo info = {0};
     FsFileSystem fs;
     rc = fsldrOpenCodeFileSystem(&info, c->program, storage, "", (FsContentAttributes)c->attributes, &fs);
     if (locate) locationRestore(&l);
     if (R_FAILED(rc)) return snprintf(problem, 128, "its code can't be opened (%08X)", rc), false;
-    const bool ok = addFiles(o, &fs, 0, &g_contents[c - g_contents], problem);
+    Content *own = &g_contents[c - g_contents];
+    const bool ok = addFiles(o, &fs, 0, own, problem);
+    if (ok) keepCodeInfo(own, &o->input.sections[o->input.section_count - 1].image, &info);
     fsFsClose(&fs);
     return ok;
+}
+
+// Tells FS which application a program is of, as the system does when it starts a game. Without it, FS doesn't find a program that isn't
+// running and has another ID than its application, such as the Switch 2 one of a Switch game.
+static Result programIndexSet(const Content *c) {
+    typedef struct {
+        u64 program, application;
+        u8 index, pad[15];
+    } Entry;
+    const u64 application = g_records[applicationRecord()].key.id;
+    const Entry map[] = {{application, application, 0, {0}}, {c->program, application, c->id_offset, {0}}};
+    const s32 count = 2;
+    Service *fs = fsGetServiceSession();
+    serviceAssumeDomain(fs);
+    const Result rc = serviceDispatchIn(fs, 810, count, .buffer_attrs = {SfBufferAttr_HipcMapAlias | SfBufferAttr_In}, .buffers = {{map, sizeof map}});
+    say("    program index %u of %016llx: %08X\n", c->id_offset, (unsigned long long)application, rc);
+    return rc;
+}
+
+static Result openCode(const Content *c, NcmStorageId storage, FsCodeInfo *info, FsFileSystem *fs, const char *how) {
+    for (bool keyed = false;; keyed = true) {
+        const Result rc = fsldrOpenCodeFileSystem(info, c->program, storage, "", (FsContentAttributes)c->attributes, fs);
+        say("    code, %s: %08X\n", how, rc);
+        if (VALUE(rc) != NO_KEY || keyed || !prepareKey(c)) return rc;
+    }
+}
+
+// Leaves the program's location as it was.
+static Result openCodeStopped(const Content *c, FsCodeInfo *info, FsFileSystem *fs) {
+    const NcmStorageId storage = g_records[applicationRecord()].storage;
+    Location l;
+    Result rc = locationUse(&l, c->program, c);
+    if (R_FAILED(rc)) return rc;
+    rc = openCode(c, storage, info, fs, "located");
+    if (VALUE(rc) == NOT_LOCATED && R_SUCCEEDED(programIndexSet(c))) rc = openCode(c, storage, info, fs, "with its index");
+    locationRestore(&l);
+    return rc;
+}
+
+CodeInfoResult codeInfoRead(Content *c, char problem[128]) {
+    FsCodeInfo info = {0};
+    FsFileSystem fs;
+    FsFile file;
+    s64 size = 0;
+    if (codeInfoReplaced(c->program)) return snprintf(problem, 128, "a homebrew installer made it"), CodeInfo_NotNeeded;
+    Result rc = openCodeStopped(c, &info, &fs);
+    if (R_FAILED(rc)) {
+        snprintf(problem, 128, "it can't be opened (%08X)", rc);
+        const bool holes = VALUE(rc) == NO_CODE && g_records[c->record].key.type == NcmContentMetaType_Application;
+        return holes ? CodeInfo_NotNeeded : CodeInfo_Failed;  // a dump has no base with holes
+    }
+    static const char path[FS_MAX_PATH] = "/main.npdm";
+    u8 *npdm = NULL;
+    u64 got = 0;
+    rc = fsFsOpenFile(&fs, path, FsOpenMode_Read, &file);
+    if (R_SUCCEEDED(rc)) {
+        rc = fsFileGetSize(&file, &size);
+        if (R_SUCCEEDED(rc) && size > 0 && size <= 1 << 20) npdm = malloc((size_t)size);
+        if (npdm) rc = fsFileRead(&file, 0, npdm, (u64)size, FsReadOption_None, &got);
+        fsFileClose(&file);
+    }
+    fsFsClose(&fs);
+    const char *const name = "main.npdm";
+    const NsdSource source = {memoryRead, npdm, (u64)size};
+    NsdPfs0Builder exefs;
+    if (R_FAILED(rc) || !npdm || got != (u64)size || nsdPfs0Build(&name, &source, 1, &exefs)) {
+        free(npdm);
+        return snprintf(problem, 128, "its main.npdm can't be read (%08X)", rc), CodeInfo_Failed;
+    }
+    keepCodeInfo(c, &exefs.source, &info);
+    nsdPfs0BuilderFree(&exefs);
+    free(npdm);
+    if (!c->code_info) snprintf(problem, 128, "the console's isn't valid");
+    return c->code_info ? CodeInfo_Read : CodeInfo_Failed;
 }
 
 // The update the game runs with, which is the newest, or -1.
@@ -841,6 +933,41 @@ static Result walkStorage(NcmStorageId id) {
     ncmContentMetaDatabaseClose(&db);
     say("storage %u: %08X\n", id, rc);
     return rc;
+}
+
+uint32_t findApplications(u64 *ids, uint32_t most) {
+    static const NcmStorageId storages[] = {NcmStorageId_GameCard, NcmStorageId_BuiltInUser, NcmStorageId_SdCard};
+    uint32_t count = 0;
+    NcmContentMetaKey *keys = calloc(MAX_KEYS, sizeof *keys);
+    for (unsigned i = 0; keys && i < 3; i++) {
+        NcmContentMetaDatabase db;
+        s32 total = 0, n = 0;
+        Result rc = ncmOpenContentMetaDatabase(&db, storages[i]);
+        if (R_SUCCEEDED(rc)) {
+            rc = ncmContentMetaDatabaseList(&db, &total, &n, keys, MAX_KEYS, NcmContentMetaType_Application, 0, 0, UINT64_MAX, NcmContentInstallType_Full);
+            ncmContentMetaDatabaseClose(&db);
+        }
+        say("applications in storage %u: %08X, %d of %d\n", storages[i], rc, n, total);
+        for (s32 k = 0; k < n && R_SUCCEEDED(rc); k++) {
+            bool there = false;
+            for (uint32_t j = 0; j < count; j++) there |= ids[j] == keys[k].id;
+            if (!there && count < most) ids[count++] = keys[k].id;
+        }
+    }
+    free(keys);
+    return count;
+}
+
+void contentsForget(void) {
+    for (uint32_t i = 0; i < g_content_count; i++) {
+        free(g_contents[i].code_info);
+        g_contents[i].code_info = NULL;
+    }
+    g_content_count = g_record_count = 0;
+    for (unsigned i = 0; i < 2; i++) {
+        serviceClose(&g_rights[i]);
+        g_rights[i] = (Service){0};
+    }
 }
 
 bool findContents(void) {

@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
-// nsd-dump: writes the game hbmenu was opened over to an .nsd file on the SD card.
-//   sdmc:/switch/nsd-dump/<name> [<program ID>][v<version>].nsd
-// Nothing else on the console stays changed. What it did is in <program ID>.txt, next to the dump.
+// nsd-dump: writes the game hbmenu was opened over to <name> [<program ID>][v<version>].nsd, in sdmc:/switch/nsd-dump or in the
+// nsd-dump folder of a USB drive. Nothing else on the console stays changed. What it did is in sdmc:/switch/nsd-dump/<program ID>.txt.
 #include "dump.h"
+#include "stage.h"
+#include "usb_drive.h"
+#include "usb_service.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -63,6 +65,8 @@ static u64 waitFor(u64 buttons) {
 // The file -----------------------------------------------------------------------------------------------------------
 
 typedef struct {
+    bool usb;
+    Stage stage;
     FsFileSystem *fs;
     FsFile file;
     char partial[FS_MAX_PATH], path[FS_MAX_PATH];
@@ -83,31 +87,45 @@ static Result outRoom(Out *o, u64 size) {
     return rc;
 }
 
-static int outWrite(void *ctx, uint64_t offset, const void *data, size_t n) {
+static bool outPiece(void *ctx, uint64_t offset, const void *data, size_t n) {
     Out *o = ctx;
-    const u64 start = armGetSystemTick();
-    Result rc = outRoom(o, offset + n);
-    for (size_t done = 0; done < n && R_SUCCEEDED(rc);) {
-        const size_t part = n - done < 4u << 20 ? n - done : 4u << 20;
-        rc = fsFileWrite(&o->file, offset + done, (const u8 *)data + done, part, FsWriteOption_None);
-        done += part;
+    Result rc;
+    if (o->usb) {
+        rc = driveWrite(offset, data, n) ? 0 : MAKERESULT(Module_Libnx, LibnxError_IoError);
+    } else {
+        rc = outRoom(o, offset + n);
+        if (R_SUCCEEDED(rc)) rc = fsFileWrite(&o->file, offset, data, n, FsWriteOption_None);
     }
-    if (offset + n > o->end) o->end = offset + n;
-    o->ticks += armGetSystemTick() - start;
     if (R_FAILED(rc)) {
         o->rc = rc;
         say("  write of %#zx at %#llx: %08X\n", n, (unsigned long long)offset, rc);
     }
-    return R_FAILED(rc);
+    return R_SUCCEEDED(rc);
+}
+
+static int outWrite(void *ctx, uint64_t offset, const void *data, size_t n) {
+    Out *o = ctx;
+    const u64 start = armGetSystemTick();
+    const bool ok = stageWrite(&o->stage, offset, data, n);
+    if (offset + n > o->end) o->end = offset + n;
+    o->ticks += armGetSystemTick() - start;
+    return !ok;
 }
 
 static int outRead(void *ctx, uint64_t offset, void *out, size_t n) {
     Out *o = ctx;
+    if (o->usb) return !driveRead(offset, out, n);
     u64 got = 0;
     return R_FAILED(fsFileRead(&o->file, offset, out, n, FsReadOption_None, &got)) || got != n;
 }
 
-static Result outOpen(Out *o, const char *name, u64 most) {
+static Result outOpen(Out *o, const char *name, u64 most, bool usb) {
+    if (!stageOpen(&o->stage, outPiece, o)) return MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
+    o->usb = usb;
+    if (usb) {
+        snprintf(o->path, sizeof o->path, "nsd-dump/%s on the USB drive", name);
+        return driveCreate(name, most) ? 0 : MAKERESULT(Module_Libnx, LibnxError_IoError);
+    }
     o->fs = fsdevGetDeviceFileSystem("sdmc");
     if (!o->fs) return MAKERESULT(Module_Libnx, LibnxError_NotFound);
     snprintf(o->path, sizeof o->path, "/switch/nsd-dump/%s", name);
@@ -123,6 +141,25 @@ static Result outOpen(Out *o, const char *name, u64 most) {
     Result rc = fsFsCreateFile(o->fs, o->partial, 0, option);
     say("create, option %u: %08X\n", option, rc);
     if (R_SUCCEEDED(rc)) rc = fsFsOpenFile(o->fs, o->partial, FsOpenMode_Read | FsOpenMode_Write | FsOpenMode_Append, &o->file);
+    return rc;
+}
+
+// Gives the file its size and its name, or deletes it if keep is false.
+static Result outClose(Out *o, bool keep) {
+    Result rc = 0;
+    stageClose(&o->stage);
+    if (o->usb) {
+        if (keep && !driveFinish(o->end)) rc = MAKERESULT(Module_Libnx, LibnxError_IoError);
+        driveClose();
+        return rc;
+    }
+    fsFileClose(&o->file);
+    if (keep) {
+        fsFsDeleteFile(o->fs, o->path);
+        rc = fsFsRenameFile(o->fs, o->partial, o->path);
+        if (R_SUCCEEDED(rc)) rc = fsFsCommit(o->fs);
+    }
+    if (!keep || R_FAILED(rc)) fsFsDeleteFile(o->fs, o->partial);
     return rc;
 }
 
@@ -245,10 +282,10 @@ static void logHashes(const Nsd *nsd) {
     }
 }
 
-static bool dump(const char *name, u64 most) {
+static bool dump(const char *name, u64 most, bool usb) {
     static const Content *order[MAX_CONTENTS];
-    static char texts[MAX_CONTENTS][48];
-    static const char *names[MAX_CONTENTS];
+    static char texts[2 * MAX_CONTENTS][48];
+    static const char *names[2 * MAX_CONTENTS];
     const uint32_t count = fileOrder(order);
     for (uint32_t i = 0; i < count; i++) {
         const Content *c = order[i];
@@ -256,18 +293,28 @@ static bool dump(const char *name, u64 most) {
         strcat(texts[i], c->type == NsdContent_Meta ? ".cnmt.ncd" : ".ncd");
         names[i] = texts[i];
     }
+    uint32_t total = count;
+    for (uint32_t i = 0; i < count; i++) {
+        if (!order[i]->code_info) continue;
+        nsdIdText(&order[i]->id, texts[total]);
+        strcat(texts[total], ".codeinfo");
+        names[total] = texts[total];
+        total++;
+    }
 
     static Out out;
     memset(&out, 0, sizeof out);
-    Result rc = outOpen(&out, name, most);
+    Result rc = outOpen(&out, name, most, usb);
     if (R_FAILED(rc)) {
         show("The file can't be created (%08X).\n", rc);
+        stageClose(&out.stage);
+        if (usb) driveClose();
         return false;
     }
     const u64 start = armGetSystemTick();
     NsdWriter w;
     const int workers = threads();
-    int error = nsdWriterOpen(&w, (NsdSink){outWrite, &out}, names, count, NSD_DEFAULT_EXPONENT, NSD_DEFAULT_LEVEL, workers);
+    int error = nsdWriterOpen(&w, (NsdSink){outWrite, &out}, names, total, NSD_DEFAULT_EXPONENT, NSD_DEFAULT_LEVEL, workers);
     Meter meter = {.writer = &w};
     w.progress = progress;
     w.progress_ctx = &meter;
@@ -281,12 +328,15 @@ static bool dump(const char *name, u64 most) {
         say("  %.1f s: %.2f GB read in %.1f s, %.2f GB written in %.1f s\n", armTicksToNs(armGetSystemTick() - from) / 1e9,
             (g_read_bytes - bytes) / 1e9, armTicksToNs(g_read_ticks - read) / 1e9, (out.end - at) / 1e9, armTicksToNs(out.ticks - written) / 1e9);
     }
+    for (uint32_t i = 0; !error && i < count; i++)
+        if (order[i]->code_info) error = nsdWriterAddCodeInfo(&w, order[i]->code_info);
     if (!error) error = nsdWriterClose(&w);
+    if (!error && !stageFlush(&out.stage)) error = NSD_IO;
     nsdWriterFree(&w);
 
     // Opening it checks that it is complete, before it gets its name.
     char problem[256] = "";
-    if (!error && R_SUCCEEDED(rc = fsFileSetSize(&out.file, out.end)) && R_SUCCEEDED(rc = fsFileFlush(&out.file))) {
+    if (!error && (usb || (R_SUCCEEDED(rc = fsFileSetSize(&out.file, out.end)) && R_SUCCEEDED(rc = fsFileFlush(&out.file))))) {
         Nsd nsd;
         error = nsdOpen(&nsd, (NsdSource){outRead, &out, out.end}, problem);
         if (!error) {
@@ -295,17 +345,13 @@ static bool dump(const char *name, u64 most) {
             nsdClose(&nsd);
         }
     }
-    fsFileClose(&out.file);
     if (R_FAILED(out.rc)) rc = out.rc;
-    if (!error && R_SUCCEEDED(rc)) {
-        fsFsDeleteFile(out.fs, out.path);
-        rc = fsFsRenameFile(out.fs, out.partial, out.path);
-        if (R_SUCCEEDED(rc)) rc = fsFsCommit(out.fs);
-    }
+    const Result closed = outClose(&out, !error && R_SUCCEEDED(rc));
+    if (R_SUCCEEDED(rc)) rc = closed;
     if (error || R_FAILED(rc)) {
-        fsFsDeleteFile(out.fs, out.partial);
         if (error == NSD_CANCELLED) show("\nStopped. Nothing was kept.\n");
         else if (modIsRunning()) show("\nThis game was started with a mod on. Close the game and start it again. Nothing was kept.\n");
+        else if (usb && (R_FAILED(out.rc) || !error)) show("\nThe dump failed: the USB drive is full or was unplugged. If its nsd-dump folder has a .partial file, delete it.\n");
         else show("\nThe dump failed: %s (%08X). Nothing was kept.\n", problem[0] ? problem : nsdError(error), rc);
         return false;
     }
@@ -395,6 +441,7 @@ static bool check(u64 *most) {
                 }
                 if (c->type == NsdContent_Program && !(c->sections & 2)) show("  %s, Program %u: no RomFS\n", recordName(r->key.type), c->id_offset);
                 if (c->type == NsdContent_Program && !(c->sections & 4)) show("  %s, Program %u: no logo\n", recordName(r->key.type), c->id_offset);
+                if (c->type == NsdContent_Program && !c->code_info) show("  %s, Program %u: no code signature\n", recordName(r->key.type), c->id_offset);
                 *most += body + (body >> 16) + 2 * NSD_PREFIX_SIZE;
                 contentClose(&o);
             } else if (o.holes || olderUpdate(c->record)) {
@@ -414,6 +461,50 @@ static bool check(u64 *most) {
     if (modCount()) show("\nTurn these off, then close the game and start it again.\n");
     else if (modIsRunning()) show("\nThis game was started with a mod on. Close the game and start it again.\n");
     return !bad && !repacked && !modCount() && !modIsRunning();
+}
+
+// The USB drive ------------------------------------------------------------------------------------------------------
+
+static enum { USB_NEW, USB_WAITING, USB_READY, USB_FAILED } g_usb;
+
+// Finds the drive, which is only taken once. False if there is none to dump to.
+static bool usbFind(void) {
+    const Pipes pipes = {hsSend, hsReceive, HS_DATA_SIZE};
+    const char *problem = "the console can't use it";
+    HsDrive drive;
+    if (g_usb == USB_NEW) {
+        const Result rc = hsOpen();
+        if (rc == 0x615) show("Another program is using USB, such as a plugin for controllers. Stop it first, then press X again.\n");
+        else if (R_FAILED(rc)) show("The console's USB service can't be opened (%08X).\n", rc);
+        if (R_FAILED(rc)) return false;
+        g_usb = USB_WAITING;
+    }
+    if (g_usb == USB_WAITING) {
+        int taken;
+        show("Plug in an exFAT USB drive, or press B to go back.\n");
+        while (!(taken = hsTake(&drive))) {
+            padUpdate(&g_pad);
+            if (!appletMainLoop() || (padGetButtonsDown(&g_pad) & HidNpadButton_B)) return false;
+            consoleUpdate(NULL);
+        }
+        if (taken > 0 && driveOpen(&pipes, &problem)) {
+            g_usb = USB_READY;
+        } else {
+            g_usb = USB_FAILED;
+            show("This drive can't be used: %s.\n", problem);
+        }
+    }
+    if (g_usb == USB_FAILED) show("Open nsd-dump again to use another drive.\n");
+    return g_usb == USB_READY;
+}
+
+// Whether the player wants the dump on the USB drive, once it is there.
+static bool usbChosen(const char *name) {
+    if (!usbFind()) return false;
+    show("\n%s has %.1f GB free.\n", driveName(), driveSpace() / 1e9);
+    if (driveHas(name)) show("This game is already dumped there. Dumping it again replaces that file.\n");
+    show("\nPress A to dump it to this drive, or B to go back. Don't unplug it during the dump.\n\n");
+    return waitFor(HidNpadButton_A | HidNpadButton_B) & HidNpadButton_A;
 }
 
 // False if the player chose to go back, so there is nothing left to read on the screen.
@@ -444,12 +535,18 @@ static bool run(void) {
     FsFileSystem *sd = fsdevGetDeviceFileSystem("sdmc");
     if (sd) fsFsGetFreeSpace(sd, "/", &space);
     show("The dump takes %.1f GB at most. The SD card has %.1f GB free.\n", most / 1e9, space / 1e9);
-    if (!stat(path, &st)) show("This game is already dumped. Dumping it again replaces that file.\n");
-    show("\nPress A to dump it, or + to go back.\n\n");
-    if (!(waitFor(HidNpadButton_A | HidNpadButton_Plus) & HidNpadButton_A)) return false;
+    if (!stat(path, &st)) show("This game is already dumped there. Dumping it again replaces that file.\n");
+    bool usb = false;
+    while (!usb) {
+        show("\nPress A to dump it to the SD card, X for a USB drive, or + to go back.\n\n");
+        const u64 down = waitFor(HidNpadButton_A | HidNpadButton_X | HidNpadButton_Plus);
+        if (!down || (down & HidNpadButton_Plus)) return false;
+        if (down & HidNpadButton_A) break;
+        usb = usbChosen(name);
+    }
     const Result awake = appletSetAutoSleepDisabled(true), playing = appletSetMediaPlaybackState(true);
     say("kept awake: %08X, %08X, %08X\n", awake, playing, appletReportUserIsActive());
-    dump(name, most);
+    if (dump(name, most, usb) && usb) show("You can unplug the drive.\n");
     appletSetMediaPlaybackState(false);
     appletSetAutoSleepDisabled(false);
     return true;
@@ -470,6 +567,8 @@ int main(void) {
     say("program %016llx, firmware %u.%u.%u\n", (unsigned long long)g_program, HOSVER_MAJOR(hos), HOSVER_MINOR(hos), HOSVER_MICRO(hos));
 
     const bool wait = run();
+    driveClose();
+    hsClose();
     consoleClose();
     say("end\n");
     if (g_log) fclose(g_log);

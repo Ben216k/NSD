@@ -1,9 +1,11 @@
 .DS_Store
 /build/
 dumper/build/
+legacy/build/
 __pycache__/
 *.elf
 *.nacp
 *.nro
 *.map
 dumper/local/
+legacy/local/

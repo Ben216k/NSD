@@ -58,6 +58,8 @@ def unpack(nca, kind, base, moved, title, folder):
     if moved:
         start = nca.with_rights(title) + start[0xC00:]
     (folder / f"raw.{nca.storage.size}.bin").write_bytes(start)
+    if kind == "program":
+        (folder / "codeinfo.bin").write_bytes(nca.code_info(start))
     for index, value in sections(nca, kind, base).items():
         if isinstance(value, dict):
             (folder / str(index)).mkdir()

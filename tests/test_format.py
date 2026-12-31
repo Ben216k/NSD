@@ -86,6 +86,41 @@ def apply_patch(section, sections_of):
     return image, data_size
 
 
+class Signer:
+    """An RSA key that signs a program's code info, as Nintendo's do."""
+
+    def __init__(self, bits, seed):
+        self.random, self.size = random.Random(seed), bits // 8
+        while True:
+            p, q = self.prime(bits // 2), self.prime(bits // 2)
+            self.n = p * q
+            if self.n.bit_length() == bits and (p - 1) * (q - 1) % 65537:
+                break
+        self.d = pow(65537, -1, (p - 1) * (q - 1))
+
+    def prime(self, bits):
+        while True:
+            p = self.random.getrandbits(bits) | 3 << (bits - 2) | 1
+            if all(p % k for k in range(3, 2000, 2)) and all(pow(a, p - 1, p) == 1 for a in (2, 3, 5, 7)):
+                return p
+
+    def npdm(self):
+        key = self.n.to_bytes(self.size, "big")
+        acid = (self.random.randbytes(self.size) + key + b"ACID").ljust(0x400, b"\0")
+        return b"META".ljust(0x78, b"\0") + struct.pack("<II", 0x100, len(acid)) + bytes(0x80) + acid
+
+    def code_info(self):
+        digest, salt = self.random.randbytes(32), self.random.randbytes(32)
+        sha = lambda b: hashlib.sha256(b).digest()
+        h = sha(bytes(8) + digest + salt)
+        db = (b"\1" + salt).rjust(self.size - 33, b"\0")
+        mask = b"".join(sha(h + i.to_bytes(4, "big")) for i in range(len(db) // 32 + 1))
+        e = bytearray(a ^ b for a, b in zip(db, mask)) + h + b"\xbc"
+        e[0] &= 0x7F
+        signature = pow(int.from_bytes(e, "big"), self.d, self.n).to_bytes(self.size, "big")
+        return signature.ljust(0x180, b"\0") + digest + b"\1\0\0\0"
+
+
 class Game:
     """Writes an unpacked NSD. Contents are {ID: {index: bytes}}."""
 
@@ -300,6 +335,76 @@ class Format(unittest.TestCase):
         change("second raw", False, lambda p: shutil.copy(next(p.glob("raw.*")), p / "raw.1.bin"))
         change("stray file", False, lambda p: (p / "notes.txt").write_bytes(b"x"))
         change("leading zero", False, lambda p: (p / "0.pfs0").rename(p / "00.pfs0"))
+
+    def test_code_info(self):
+        # A Switch game with a Switch 2 Edition: 2048-bit and 3072-bit keys.
+        signers = Signer(2048, 1), Signer(3072, 2)
+        infos = [s.code_info() for s in signers]
+        folder, out = self.dir / "signed", self.dir / "signed.nsd"
+        g = Game(folder)
+        code = [pfs0({"main": b"code", "main.npdm": s.npdm()}) for s in signers]
+        g.record(APPLICATION, APP, 0, [(PROGRAM, i, {0: code[i], 1: random.randbytes(5000)}) for i in (0, 1)])
+        self.assertEqual(run("pack", folder, out).returncode, 0)
+        without, hashes = out.read_bytes(), run("hash", out).stdout
+        programs = {next(k for k, v in g.contents.items() if v[0] == code[i]): infos[i] for i in (0, 1)}
+        for content, info in programs.items():
+            (folder / content / "codeinfo.bin").write_bytes(info)
+        self.assertEqual(run("pack", folder, out).stderr.count("nsdtool"), 0)
+        good = out.read_bytes()
+        entries = read_pfs0(good)
+        self.assertEqual(list(entries), g.order + [c + ".codeinfo" for c in sorted(programs)])
+        self.assertEqual({k: v for k, v in entries.items() if k not in g.order}, {c + ".codeinfo": i for c, i in programs.items()})
+        # The rest of the file, and the dump hashes, are the ones it has without them.
+        self.assertEqual({k: v for k, v in entries.items() if k in g.order}, read_pfs0(without))
+        self.assertEqual(run("hash", out).stdout, hashes)
+        self.assertEqual(run("verify", out).returncode, 0)
+        self.assertEqual(run("info", out).stdout.count("code info"), 2)
+        self.assertEqual(run("extract", out, self.dir / "signed.out").returncode, 0)
+        run("pack", self.dir / "signed.out", self.dir / "signed.again")
+        self.assertEqual((self.dir / "signed.again").read_bytes(), good)
+
+        # Adding them to the file without them gives the same one.
+        late, signatures = self.dir / "late.nsd", self.dir / "signatures.bin"
+        late.write_bytes(without)
+        lines = [bytes.fromhex(c) + i for c, i in programs.items()]
+        signatures.write_bytes(b"NSDSIGS1" + b"".join([bytes(16) + infos[0]] + lines))
+        for _ in range(2):  # the second time they are there already
+            self.assertEqual(run("legacy", "add-sig", signatures, late).returncode, 0)
+            self.assertEqual(late.read_bytes(), good)
+        for order in lines, lines[::-1]:  # one after the other, in either order
+            late.write_bytes(without)
+            signatures.write_bytes(b"NSDSIGS1" + order[0])
+            self.assertEqual(run("legacy", "add-sig", signatures, late).returncode, 1)
+            self.assertEqual(run("verify", late).returncode, 0)
+            signatures.write_bytes(b"NSDSIGS1" + order[1])
+            self.assertEqual(run("legacy", "add-sig", signatures, late).returncode, 0)
+            self.assertEqual(late.read_bytes(), good)
+        late.write_bytes(without)
+        swapped = [lines[0][:16] + lines[1][16:], lines[1][:16] + lines[0][16:]]
+        for content in (b"", bytes(16) + infos[0], b"".join(swapped)):
+            signatures.write_bytes(b"NSDSIGS1" + content)
+            self.assertEqual(run("legacy", "add-sig", signatures, late).returncode, 1)
+            self.assertEqual(late.read_bytes(), without)
+        for content in (b"", b"NSDSIGS1x", b"other"):
+            signatures.write_bytes(content)
+            self.assertIn("isn't a signature file", run("legacy", "add-sig", signatures, late).stderr)
+        self.assertEqual(list(self.dir.glob("*.partial")), [])
+
+        bad = self.dir / "signed.bad"
+        for info in infos:
+            for at in (0, 0xFF, 0x17F, 0x180, 0x19F, 0x1A0, 0x1A3):
+                data = bytearray(good)
+                data[good.index(info) + at] ^= 1
+                bad.write_bytes(data)
+                self.assertEqual(run("verify", bad).returncode, 1, hex(at))
+        a, b = (c.encode() for c in sorted(programs))
+        control = g.order[0][:32].encode()
+        for old, new in ((a, b), (a, b"0" * 32), (a, control)):  # twice, of nothing, and of a content without code
+            bad.write_bytes(good.replace(old + b".codeinfo", new + b".codeinfo"))
+            self.assertEqual(run("verify", bad).returncode, 1)
+        first, second = programs
+        (folder / first / "codeinfo.bin").write_bytes(programs[second])
+        self.assertIn("isn't of its code", run("pack", folder, bad).stderr)
 
     def test_program_needs_its_code(self):
         with tempfile.TemporaryDirectory() as t:

@@ -408,6 +408,11 @@ class Nca:
         self.check_name(want)
         return rekeyed
 
+    def code_info(self, start):
+        """What the console checks the code of a Switch program with, from the first 0xC00 bytes of its original NCA."""
+        h = xts_header(self.keys.get("header_key", 32), start[:0xC00])
+        return h[0x100:0x200] + bytes(0x80) + hashlib.sha256(h[0x200:0x400]).digest() + b"\1\0\0\0"
+
     def with_rights(self, title):
         """Its first 0xC00 bytes with a title key's rights ID, and no keys of its own, put back, as they were before a tool
         moved its title key into it: all that changes. Only right if the whole NCA then matches its record."""

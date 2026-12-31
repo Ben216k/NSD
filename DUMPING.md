@@ -78,6 +78,13 @@ is. With the update's storage it fails with 0x408.
 Without these steps the console gives the update's code and no error, so the dumper must check that `main` has another build ID than the
 update's.
 
+A program that isn't running and has another ID than its application, such as the Switch 2 one of a Switch game, gives 0x408. FS first has
+to be told which application it is of, with `fsp-srv` command 810, `RegisterProgramIndexMapInfo`.
+
+The command also fills a 0x1A4 byte buffer, which is the [code info](SPEC.md#code-info). A dumper should check its signature with the
+`main.npdm` it read. If kaiHEN's folder for the game has a `code_verification.bin`, it can be another game's with a valid signature, so the
+dumper must leave it out.
+
 ## Mods
 
 The running game's RomFS and ExeFS include whatever custom firmware layers over them. A dumper must not write a game with mods on, so it
