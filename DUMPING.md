@@ -58,8 +58,9 @@ FS opens a content by its path, decrypted, once it has the key:
 - The game's own updated RomFS opens with `fsp-srv` command 200, and that of its other programs with 205.
   The Switch 2 programs of Breath of the Wild, Tears of the Kingdom and Pokemon Legends Z-A can read their Switch program this way, and
   their `main.npdm` lists it as content they may read. In Super Mario Party Jamboree, 205 fails from either program with 0xCD720002 or
-  0xE7720002, so each one's update can only be read while that one runs. HOME starts its Switch program. With kaiHEN, holding R while
-  picking Jamboree TV in the game's menu opens hbmenu over the Switch 2 one.
+  0xE7720002, so each one's update can only be opened this way while that one runs. HOME starts its Switch program. With kaiHEN, holding R
+  while picking Jamboree TV in the game's menu opens hbmenu over the Switch 2 one. That program is only in the update, so its content
+  isn't a patch, and a dumper can first try to open it by its path from the Switch one. If that fails, it takes a run over each.
 - An update's HtmlDocument can have a key that isn't given for opening it by itself. Ocarina of Time's is one. The system opens it by
   program ID, with the update over the base: `ResolveApplicationContentPath`, then `OpenFileSystemWithPatch`. That gives files, so the
   dumper builds the image as SPEC.md says. It must first check that this gives the console's own image for another content of the

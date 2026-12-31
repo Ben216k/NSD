@@ -362,7 +362,8 @@ static bool dump(const char *name, u64 most, bool usb) {
 
 // Jamboree -----------------------------------------------------------------------------------------------------------
 //
-// The run over Jamboree TV saves its program as part 1. The run over the original game then dumps everything with it.
+// The original game can't open Jamboree TV's program as the game does. If it can't be opened by its path either, the dump takes two runs:
+// the one over Jamboree TV saves its program as part 1, and the one over the original game then dumps everything with it.
 
 static int partRead(void *ctx, uint64_t offset, void *out, size_t n) {
     u64 got = 0;
@@ -404,8 +405,7 @@ static bool partFind(Content *c) {
     return true;
 }
 
-static void partsClose(bool remove) {
-    FsFileSystem *sd = fsdevGetDeviceFileSystem("sdmc");
+static void partsClose(void) {
     for (uint32_t i = 0; i < g_content_count; i++) {
         Content *c = &g_contents[i];
         if (!c->part) continue;
@@ -415,11 +415,15 @@ static void partsClose(bool remove) {
         free(c->part);
         free(file);
         c->part = NULL;
-        char name[48], path[FS_MAX_PATH] = {0};
-        partName(c, name);
-        snprintf(path, sizeof path, "/switch/nsd-dump/%s", name);
-        if (remove && sd) say("%s deleted: %08X\n", name, fsFsDeleteFile(sd, path));
     }
+}
+
+static void partDelete(const Content *c) {
+    FsFileSystem *sd = fsdevGetDeviceFileSystem("sdmc");
+    char name[48], path[FS_MAX_PATH] = {0};
+    partName(c, name);
+    snprintf(path, sizeof path, "/switch/nsd-dump/%s", name);
+    if (sd && R_SUCCEEDED(fsFsDeleteFile(sd, path))) say("%s deleted\n", name);
 }
 
 // Jamboree TV's program. NULL for every other game, and for Jamboree without its Switch 2 Edition.
@@ -474,6 +478,19 @@ static bool partSave(const Content *c) {
     else if (error || R_FAILED(rc)) show("\nIt couldn't be saved: %s (%08X). Nothing was kept.\n", problem[0] ? problem : nsdError(error), rc);
     else say("%s, %llu bytes\n", out.path, (unsigned long long)out.end);
     return !error && R_SUCCEEDED(rc);
+}
+
+// Whether all of it can be read from the original game.
+static bool tvOpens(const Content *tv) {
+    static Opened o;
+    char problem[128];
+    bool romfs = false;
+    say("Jamboree TV from the original game:\n");
+    const bool ok = contentOpen(tv, &o, problem);
+    for (uint32_t i = 0; ok && i < o.input.section_count; i++) romfs |= o.input.sections[i].index == 1;
+    say("  %s\n", !ok ? problem : romfs ? "opened" : "it has no RomFS");
+    if (ok) contentClose(&o);
+    return ok && romfs;
 }
 
 static void sayPartOne(void) {
@@ -677,7 +694,7 @@ static bool run(void) {
     }
     if (!findContents()) return true;
     Content *tv = jamboreeTv();
-    const bool final = tv && g_program == JAMBOREE;
+    const bool final = tv && g_program == JAMBOREE && !tvOpens(tv);
     if (final && !partFind(tv)) {
         sayPartOne();
         return true;
@@ -720,7 +737,8 @@ static bool run(void) {
     const bool dumped = dump(name, most, usb);
     if (dumped && usb) show("You can unplug the drive.\n");
     if (dumped && final) show("\nCongrats!! Now the real party can start! This is the only game we know of that\nis this way.\n");
-    partsClose(dumped);
+    partsClose();
+    if (dumped && tv) partDelete(tv);
     appletSetMediaPlaybackState(false);
     appletSetAutoSleepDisabled(false);
     return true;
@@ -741,7 +759,7 @@ int main(void) {
     say("program %016llx, firmware %u.%u.%u\n", (unsigned long long)g_program, HOSVER_MAJOR(hos), HOSVER_MINOR(hos), HOSVER_MICRO(hos));
 
     const bool wait = run();
-    partsClose(false);
+    partsClose();
     driveClose();
     hsClose();
     consoleClose();

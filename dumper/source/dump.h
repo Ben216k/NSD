@@ -10,7 +10,7 @@
 #define MAX_CONTENTS 2048
 // An update's content that changes nothing is a patch of this size. Its image is the base's.
 #define EMPTY_PATCH 66048
-// Super Mario Party Jamboree is the only game that is dumped in two runs, as its two programs can't read each other's update.
+// Super Mario Party Jamboree is the only game whose two programs can't read each other's update as the game.
 #define JAMBOREE 0x0100965017338000ULL     // the original game, which HOME starts
 #define JAMBOREE_TV 0x0400965017338001ULL  // the Switch 2 program, which the original game starts
 

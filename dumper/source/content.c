@@ -598,6 +598,12 @@ static bool addImage(Opened *o, const Content *c, uint32_t index, char problem[1
     Result rc;
     if (c->type == NsdContent_Program && record == NcmContentMetaType_Patch) {
         rc = olderUpdate(c->record) ? openOlder(c, &o->image) : openRunning(c, &o->image);
+        // Jamboree TV's program is only in the update, so its content has a whole RomFS and not a patch.
+        if (VALUE(rc) == NOT_ALLOWED && c->program == JAMBOREE_TV) {
+            say("    as the game: %08X\n", rc);
+            rc = openImage(c, TYPE_ROM, &o->image);
+            say("    by its path: %08X\n", rc);
+        }
     } else if (c->type == NsdContent_Data && record == NcmContentMetaType_DataPatch) {
         rc = openAddOnUpdate(c, &o->image);
     } else {
