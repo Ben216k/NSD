@@ -15,6 +15,7 @@
 #define NOT_LOCATED 0x408u   // lr has no path for the program
 #define NO_CODE 0x244802u    // a base with holes has none
 #define NO_SECTION 0x7D202u  // the content doesn't have that section
+#define NOT_ALLOWED 0x320002u  // the running program can't open another one of its game
 
 // The file system types FS takes. libnx has no name for 1.
 enum { TYPE_ROM = 1, TYPE_LOGO = 2, TYPE_CONTROL = 3, TYPE_MANUAL = 4, TYPE_META = 5, TYPE_DATA = 6 };
@@ -606,6 +607,7 @@ static bool addImage(Opened *o, const Content *c, uint32_t index, char problem[1
     if (VALUE(rc) == NO_SECTION && c->type == NsdContent_Program) return true;
     const bool updatedManual = c->type == NsdContent_HtmlDocument && record == NcmContentMetaType_Patch;
     if (VALUE(rc) == NO_KEY && updatedManual) return addUpdatedManual(o, c, 0, problem);
+    o->denied = VALUE(rc) == NOT_ALLOWED && c->type == NsdContent_Program && c->program == JAMBOREE && g_program == JAMBOREE_TV;
     if (R_FAILED(rc)) return snprintf(problem, 128, "%s (%08X)", VALUE(rc) == NO_KEY ? "the console didn't give its key" : "its RomFS can't be opened", rc), false;
     o->has_image = true;
     NsdSource image = {0};
@@ -786,19 +788,23 @@ static bool addUpdatedManual(Opened *o, const Content *c, uint64_t want, char pr
 
 // Opening a content --------------------------------------------------------------------------------------------------
 
-bool contentOpen(const Content *c, Opened *o, char problem[128]) {
-    memset(o, 0, sizeof *o);
-    problem[0] = 0;
-    o->input.raw_size = c->size;
+bool contentPrefix(const Content *c, uint8_t prefix[NSD_PREFIX_SIZE], char problem[128]) {
     NcmContentStorage cs;
     Result rc = ncmOpenContentStorage(&cs, g_records[c->record].storage);
     if (R_SUCCEEDED(rc)) {
         const size_t n = c->size < NSD_PREFIX_SIZE ? (size_t)c->size : NSD_PREFIX_SIZE;
-        rc = ncmContentStorageReadContentIdFile(&cs, o->input.prefix, n, (const NcmContentId *)&c->id, 0);
+        rc = ncmContentStorageReadContentIdFile(&cs, prefix, n, (const NcmContentId *)&c->id, 0);
         ncmContentStorageClose(&cs);
     }
-    bool ok = R_SUCCEEDED(rc);
-    if (!ok) snprintf(problem, 128, "its raw bytes can't be read (%08X)", rc);
+    if (R_FAILED(rc)) snprintf(problem, 128, "its raw bytes can't be read (%08X)", rc);
+    return R_SUCCEEDED(rc);
+}
+
+bool contentOpen(const Content *c, Opened *o, char problem[128]) {
+    memset(o, 0, sizeof *o);
+    problem[0] = 0;
+    o->input.raw_size = c->size;
+    bool ok = contentPrefix(c, o->input.prefix, problem);
     switch (c->type) {
         case NsdContent_Meta: ok = ok && addFilesByType(o, c, TYPE_META, 0, problem); break;
         case NsdContent_Program:
@@ -815,9 +821,10 @@ bool contentOpen(const Content *c, Opened *o, char problem[128]) {
             ok = false;
     }
     if (!ok) {
-        const bool holes = o->holes;
+        const bool holes = o->holes, denied = o->denied;
         contentClose(o);
         o->holes = holes;
+        o->denied = denied;
     }
     return ok;
 }

@@ -41,7 +41,7 @@ include $(DEVKITPRO)/libounce/switch2_rules
 TARGET		:=	nsd-dump
 APP_TITLE	:=	nsd-dump
 APP_AUTHOR	:=	Ben216k
-APP_VERSION	:=	1.1.0
+APP_VERSION	:=	1.1.1d
 BUILD		:=	build
 SOURCES		:=	source
 DATA		:=	data

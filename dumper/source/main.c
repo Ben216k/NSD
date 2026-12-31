@@ -238,7 +238,7 @@ static int addContent(NsdWriter *w, const Content *c, const Content *const *left
         }
     }
     uint32_t patches = 0;
-    for (uint32_t i = 0; i < left_count; i++) patches += baseOf(left[i]) == c;
+    for (uint32_t i = 0; i < left_count; i++) patches += !left[i]->part && baseOf(left[i]) == c;
     for (uint32_t i = 0; i < o.input.section_count; i++)
         if (o.input.sections[i].kind == NsdKind_RomFs) o.input.sections[i].later_patches = patches;
     const int rc = nsdWriterAdd(w, &o.input);
@@ -323,7 +323,7 @@ static bool dump(const char *name, u64 most, bool usb) {
         const Content *c = order[i];
         const u64 from = armGetSystemTick(), read = g_read_ticks, bytes = g_read_bytes, written = out.ticks, at = out.end;
         show("[%u/%u] %s, %s\n", (unsigned)i + 1, (unsigned)count, recordName(g_records[c->record].key.type), contentName(c->type));
-        error = addContent(&w, c, &order[i + 1], count - i - 1);
+        error = c->part ? nsdWriterCopy(&w, &c->part->entry) : addContent(&w, c, &order[i + 1], count - i - 1);
         printf("\r                                                        \r");
         say("  %.1f s: %.2f GB read in %.1f s, %.2f GB written in %.1f s\n", armTicksToNs(armGetSystemTick() - from) / 1e9,
             (g_read_bytes - bytes) / 1e9, armTicksToNs(g_read_ticks - read) / 1e9, (out.end - at) / 1e9, armTicksToNs(out.ticks - written) / 1e9);
@@ -360,6 +360,156 @@ static bool dump(const char *name, u64 most, bool usb) {
     return true;
 }
 
+// Jamboree -----------------------------------------------------------------------------------------------------------
+//
+// The run over Jamboree TV saves its program as part 1. The run over the original game then dumps everything with it.
+
+static int partRead(void *ctx, uint64_t offset, void *out, size_t n) {
+    u64 got = 0;
+    return R_FAILED(fsFileRead(ctx, offset, out, n, FsReadOption_None, &got)) || got != n;
+}
+
+static void partName(const Content *c, char name[48]) {
+    nsdIdText(&c->id, name);
+    strcat(name, ".part");
+}
+
+// Opens part 1, which stays open until nsd-dump closes.
+static bool partFind(Content *c) {
+    FsFileSystem *sd = fsdevGetDeviceFileSystem("sdmc");
+    char name[48], path[FS_MAX_PATH] = {0}, problem[128] = "";
+    partName(c, name);
+    snprintf(path, sizeof path, "/switch/nsd-dump/%s", name);
+    FsFile *file = calloc(1, sizeof *file);
+    Part *p = calloc(1, sizeof *p);
+    uint8_t *prefix = calloc(1, NSD_PREFIX_SIZE);
+    s64 size = 0;
+    int error = NSD_IO;
+    if (sd && file && p && prefix && R_SUCCEEDED(fsFsOpenFile(sd, path, FsOpenMode_Read, file))) {
+        if (R_SUCCEEDED(fsFileGetSize(file, &size)) && contentPrefix(c, prefix, problem))
+            error = partOpen(p, (NsdSource){partRead, file, (u64)size}, &c->id, c->size, prefix);
+        say("  %s: %s\n", name, error ? problem[0] ? problem : nsdError(error) : "opened");
+        if (error) fsFileClose(file);
+    }
+    free(prefix);
+    if (!error && p->has_code_info && (c->code_info = malloc(NSD_CODE_INFO_SIZE))) memcpy(c->code_info, p->code_info, NSD_CODE_INFO_SIZE);
+    if (error || (p->has_code_info && !c->code_info)) {
+        free(p);
+        free(file);
+        return false;
+    }
+    for (uint32_t i = 0; i < p->ncd.section_count; i++) c->sections |= 1u << p->ncd.sections[i].index;
+    memcpy(c->build, p->build, sizeof c->build);
+    c->part = p;
+    return true;
+}
+
+static void partsClose(bool remove) {
+    FsFileSystem *sd = fsdevGetDeviceFileSystem("sdmc");
+    for (uint32_t i = 0; i < g_content_count; i++) {
+        Content *c = &g_contents[i];
+        if (!c->part) continue;
+        FsFile *file = c->part->file.ctx;
+        partClose(c->part);
+        fsFileClose(file);
+        free(c->part);
+        free(file);
+        c->part = NULL;
+        char name[48], path[FS_MAX_PATH] = {0};
+        partName(c, name);
+        snprintf(path, sizeof path, "/switch/nsd-dump/%s", name);
+        if (remove && sd) say("%s deleted: %08X\n", name, fsFsDeleteFile(sd, path));
+    }
+}
+
+// Jamboree TV's program. NULL for every other game, and for Jamboree without its Switch 2 Edition.
+static Content *jamboreeTv(void) {
+    for (uint32_t i = 0; i < g_content_count; i++) {
+        Content *c = &g_contents[i];
+        if (c->type == NsdContent_Program && c->program == JAMBOREE_TV && !olderUpdate(c->record)) return c;
+    }
+    return NULL;
+}
+
+static bool partSave(const Content *c) {
+    static Out out;
+    memset(&out, 0, sizeof out);
+    char name[48], ncd[48], info[48], problem[128] = "";
+    partName(c, name);
+    nsdIdText(&c->id, ncd);
+    nsdIdText(&c->id, info);
+    strcat(ncd, ".ncd");
+    strcat(info, ".codeinfo");
+    const char *names[] = {ncd, info};
+    Result rc = outOpen(&out, name, c->size, false);
+    if (R_FAILED(rc)) {
+        show("The file can't be created (%08X).\n", rc);
+        stageClose(&out.stage);
+        return false;
+    }
+    NsdWriter w;
+    int error = nsdWriterOpen(&w, (NsdSink){outWrite, &out}, names, c->code_info ? 2 : 1, NSD_DEFAULT_EXPONENT, NSD_DEFAULT_LEVEL, threads());
+    Meter meter = {.writer = &w};
+    w.progress = progress;
+    w.progress_ctx = &meter;
+    if (!error) error = addContent(&w, c, NULL, 0);
+    printf("\r                                                        \r");
+    if (!error && c->code_info) error = nsdWriterAddCodeInfo(&w, c->code_info);
+    if (!error) error = nsdWriterClose(&w);
+    if (!error && !stageFlush(&out.stage)) error = NSD_IO;
+    nsdWriterFree(&w);
+    if (!error && R_SUCCEEDED(rc = fsFileSetSize(&out.file, out.end)) && R_SUCCEEDED(rc = fsFileFlush(&out.file))) {
+        static Part part;
+        uint8_t *prefix = calloc(1, NSD_PREFIX_SIZE);
+        error = !prefix ? NSD_MEMORY : !contentPrefix(c, prefix, problem) ? NSD_IO : partOpen(&part, (NsdSource){outRead, &out, out.end}, &c->id, c->size, prefix);
+        if (!error) partClose(&part);
+        free(prefix);
+    }
+    if (R_FAILED(out.rc)) rc = out.rc;
+    if (!error && modIsRunning()) error = NSD_INPUT;
+    const Result closed = outClose(&out, !error && R_SUCCEEDED(rc));
+    if (R_SUCCEEDED(rc)) rc = closed;
+    if (error == NSD_CANCELLED) show("\nStopped. Nothing was kept.\n");
+    else if (modIsRunning()) show("\nThis game was started with a mod on. Close the game and start it again. Nothing was kept.\n");
+    else if (error || R_FAILED(rc)) show("\nIt couldn't be saved: %s (%08X). Nothing was kept.\n", problem[0] ? problem : nsdError(error), rc);
+    else say("%s, %llu bytes\n", out.path, (unsigned long long)out.end);
+    return !error && R_SUCCEEDED(rc);
+}
+
+static void sayPartOne(void) {
+    show("\nGood morning, Mario Party! This game is special, so the process for dumping it\n"
+         "is unique.\n\n"
+         "Please close Jamboree to the HOME Menu, then launch it WITHOUT HOLDING R.\n"
+         "Navigate to Jamboree TV, start holding R, and press A. Keep holding R until\n"
+         "hbmenu opens.\n\n"
+         "This will launch hbmenu over Jamboree TV specifically, so you can launch\n"
+         "nsd-dump and start PART 1 of the dump.\n");
+}
+
+// False if the player chose to go back.
+static bool savePart(const Content *tv) {
+    char name[48], path[96];
+    struct stat st;
+    partName(tv, name);
+    snprintf(path, sizeof path, OUT "/%s", name);
+    show("\nHello from Jamboree TV! Today we are live from the cursed game!\n\n"
+         "You will need to dump this game twice, once over Jamboree TV and once over\n"
+         "the original game. Once this dump is finished, YOU WILL NOT HAVE THE COMPLETE\n"
+         "DUMP. But you can start here! Once this is done, you will need to relaunch\n"
+         "hbmenu over the original game from the HOME Menu.\n");
+    if (!stat(path, &st)) show("\nPart 1 is already saved, so you can go straight to the original game. Saving it\n"
+                                 "again replaces it.\n");
+    show("\nPress A to save the first part, or + to go back.\n\n");
+    if (!(waitFor(HidNpadButton_A | HidNpadButton_Plus) & HidNpadButton_A)) return false;
+    if (!partSave(tv)) return true;
+    show("Part 1 is saved.\n\n"
+         "YOU ARE NOT DONE YET.\n\n"
+         "Close this game, then from the HOME Menu, start hbmenu over Jamboree with R\n"
+         "like you normally do (not from within the game this time). You will be given\n"
+         "the next step there to complete the dump.\n");
+    return true;
+}
+
 // Checking -----------------------------------------------------------------------------------------------------------
 
 // A content that isn't an update is at least as big as its sections and their hashes, which take 32 bytes for each 16 KiB. What is left
@@ -379,7 +529,7 @@ static uint32_t programsWithoutRomFs(void) {
     uint32_t bad = 0;
     for (uint32_t i = 0; i < g_content_count; i++) {
         const Content *c = &g_contents[i], *base = c->type == NsdContent_Program ? baseOf(c) : NULL;
-        if (!base || !(base->sections & 2) || c->sections & 2 || g_records[c->record].left_out) continue;
+        if (!base || !(base->sections & 2) || c->sections & 2 || g_records[c->record].left_out || c->denied) continue;
         show("  %s, Program: its RomFS wasn't found\n", recordName(g_records[c->record].key.type));
         bad++;
     }
@@ -403,10 +553,12 @@ static uint32_t programsWithSameCode(void) {
     return bad;
 }
 
+typedef enum { Check_Failed, Check_Part, Check_Whole } CheckResult;
+
 // Opens everything once, so that a game that can't be dumped is known before anything is written.
-static bool check(u64 *most) {
+static CheckResult check(u64 *most) {
     static Opened o;
-    uint32_t bad = 0, repacked = 0;
+    uint32_t bad = 0, repacked = 0, denied = 0;
     // The records first, as they say what updates what.
     for (int meta = 1; meta >= 0; meta--) {
         for (uint32_t i = 0; i < g_content_count; i++) {
@@ -419,6 +571,11 @@ static bool check(u64 *most) {
             if (meta && !contentOriginal(c)) {
                 show("  %s %016llx isn't an original install\n", recordName(r->key.type), (unsigned long long)r->key.id);
                 repacked++;
+            }
+            if (c->part) {
+                say("  from part 1, %llu bytes\n", (unsigned long long)c->part->entry.size);
+                *most += c->part->entry.size;
+                continue;
             }
             bool ok = contentOpen(c, &o, problem);
             if (ok && meta && nsdRecordRead(&o.input.sections[0].image, &r->record)) {
@@ -444,6 +601,10 @@ static bool check(u64 *most) {
                 if (c->type == NsdContent_Program && !c->code_info) show("  %s, Program %u: no code signature\n", recordName(r->key.type), c->id_offset);
                 *most += body + (body >> 16) + 2 * NSD_PREFIX_SIZE;
                 contentClose(&o);
+            } else if (o.denied) {
+                say("  %s\n", problem);
+                c->denied = true;
+                denied++;
             } else if (o.holes || olderUpdate(c->record)) {
                 say("  %s\n", problem);
                 r->left_out = true;
@@ -460,7 +621,8 @@ static bool check(u64 *most) {
     if (repacked) show("\nThis game can't be dumped. A homebrew installer made it from another dump, and may have changed it.\n");
     if (modCount()) show("\nTurn these off, then close the game and start it again.\n");
     else if (modIsRunning()) show("\nThis game was started with a mod on. Close the game and start it again.\n");
-    return !bad && !repacked && !modCount() && !modIsRunning();
+    if (bad || repacked || modCount() || modIsRunning()) return Check_Failed;
+    return denied ? Check_Part : Check_Whole;
 }
 
 // The USB drive ------------------------------------------------------------------------------------------------------
@@ -514,9 +676,18 @@ static bool run(void) {
         return true;
     }
     if (!findContents()) return true;
+    Content *tv = jamboreeTv();
+    const bool final = tv && g_program == JAMBOREE;
+    if (final && !partFind(tv)) {
+        sayPartOne();
+        return true;
+    }
+    if (final) show("\nGood afternoon, Mario Party! This is the second and final step! This dump will\nbe the real dump.\n\n");
     show("Checking %u contents...\n", (unsigned)g_content_count);
     u64 most = 0;
-    if (!check(&most)) return true;
+    const CheckResult checked = check(&most);
+    if (checked == Check_Part && tv) return savePart(tv);
+    if (checked != Check_Whole) return true;
     for (uint32_t i = 0; i < g_record_count; i++) {
         const Record *r = &g_records[i];
         show("  %s %016llx v%u for %s%s\n", recordName(r->key.type), (unsigned long long)r->key.id, r->key.version,
@@ -546,7 +717,10 @@ static bool run(void) {
     }
     const Result awake = appletSetAutoSleepDisabled(true), playing = appletSetMediaPlaybackState(true);
     say("kept awake: %08X, %08X, %08X\n", awake, playing, appletReportUserIsActive());
-    if (dump(name, most, usb) && usb) show("You can unplug the drive.\n");
+    const bool dumped = dump(name, most, usb);
+    if (dumped && usb) show("You can unplug the drive.\n");
+    if (dumped && final) show("\nCongrats!! Now the real party can start! This is the only game we know of that\nis this way.\n");
+    partsClose(dumped);
     appletSetMediaPlaybackState(false);
     appletSetAutoSleepDisabled(false);
     return true;
@@ -567,6 +741,7 @@ int main(void) {
     say("program %016llx, firmware %u.%u.%u\n", (unsigned long long)g_program, HOSVER_MAJOR(hos), HOSVER_MINOR(hos), HOSVER_MICRO(hos));
 
     const bool wait = run();
+    partsClose(false);
     driveClose();
     hsClose();
     consoleClose();

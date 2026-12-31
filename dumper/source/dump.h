@@ -2,6 +2,7 @@
 #pragma once
 
 #include "../../lib/nsd.h"
+#include "part.h"
 
 #include <switch.h>
 
@@ -9,6 +10,9 @@
 #define MAX_CONTENTS 2048
 // An update's content that changes nothing is a patch of this size. Its image is the base's.
 #define EMPTY_PATCH 66048
+// Super Mario Party Jamboree is the only game that is dumped in two runs, as its two programs can't read each other's update.
+#define JAMBOREE 0x0100965017338000ULL     // the original game, which HOME starts
+#define JAMBOREE_TV 0x0400965017338001ULL  // the Switch 2 program, which the original game starts
 
 typedef struct {
     NcmContentMetaKey key;
@@ -25,6 +29,8 @@ typedef struct {
     uint8_t sections;   // a bit for each section it was found to have
     uint8_t build[32];  // its main module's build ID
     uint8_t *code_info;  // of a program, or NULL if the console has none for it
+    bool denied;  // Jamboree's original program, which Jamboree TV can't read
+    Part *part;   // Jamboree TV's program, as the run over it saved it, or NULL
 } Content;
 
 extern Record g_records[MAX_RECORDS];
@@ -36,7 +42,7 @@ extern uint32_t g_record_count, g_content_count;
 typedef struct {
     NcdInput input;
     FsStorage image;
-    bool has_image, holes;
+    bool has_image, holes, denied;
     NsdPfs0Builder pfs0[NSD_MAX_SECTIONS];
     void *files[MAX_FILES];
     uint32_t file_count;
@@ -55,6 +61,8 @@ void consoleClose(void);
 bool findContents(void);
 // Opens one content. If it can't be read, problem says why.
 bool contentOpen(const Content *c, Opened *out, char problem[128]);
+// Reads a content's first raw bytes, or all of them if it has fewer.
+bool contentPrefix(const Content *c, uint8_t prefix[NSD_PREFIX_SIZE], char problem[128]);
 void contentClose(Opened *o);
 // For more than one game: the applications that are installed, forgetting what was found of the last one, and reading only the code
 // info of a program, which doesn't have to be of the running game.
