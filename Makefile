@@ -34,11 +34,15 @@ build/%.o: %.c
 	@mkdir -p $(@D)
 	$(CC) -std=gnu11 -Wall -Wextra -D_FILE_OFFSET_BITS=64 $(CFLAGS) -I$(ZSTD) -MMD -c -o $@ $<
 
-test: $(TOOL)
+build/test_romfs: build/tests/romfs.o $(filter-out build/tool/%,$(OBJECTS))
+	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(LIBS)
+
+test: $(TOOL) build/test_romfs
 	python3 tests/test_format.py
+	build/test_romfs
 
 clean:
 	rm -rf build
 
--include $(OBJECTS:.o=.d)
+-include $(OBJECTS:.o=.d) build/tests/romfs.d
 .PHONY: test clean

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 // nsd-dump: writes the game hbmenu was opened over to <name> [<program ID>][v<version>].nsd, in sdmc:/switch/nsd-dump or in the
 // nsd-dump folder of a USB drive. Nothing else on the console stays changed. What it did is in sdmc:/switch/nsd-dump/<program ID>.txt.
+#include "copied.h"
 #include "dump.h"
+#include "restart.h"
 #include "stage.h"
 #include "usb_drive.h"
 #include "usb_service.h"
@@ -12,10 +14,15 @@
 #include <string.h>
 #include <sys/stat.h>
 
-#define OUT "sdmc:/switch/nsd-dump"
 #define GROW (1ull << 30)
 
 u64 g_program;
+extern u32 __nx_applet_exit_mode;  // 1 closes the game through the system. 0 goes back to hbloader
+
+static const char *g_self;      // this program's own file
+static bool g_resumed;          // the game was restarted for this run
+static Restart g_restart;
+static Start g_start;  // the program to restart the game as, or none
 static FILE *g_log;
 static PadState g_pad;
 
@@ -144,6 +151,12 @@ static Result outOpen(Out *o, const char *name, u64 most, bool usb) {
     return rc;
 }
 
+static u64 cardSpace(void) {
+    s64 space = 0;
+    FsFileSystem *sd = fsdevGetDeviceFileSystem("sdmc");
+    return sd && R_SUCCEEDED(fsFsGetFreeSpace(sd, "/", &space)) && space > 0 ? (u64)space : 0;
+}
+
 // Gives the file its size and its name, or deletes it if keep is false.
 static Result outClose(Out *o, bool keep) {
     Result rc = 0;
@@ -180,6 +193,16 @@ static bool progress(void *ctx, uint64_t done, uint64_t total) {
     snprintf(line, sizeof line, "%s, %llu%%. Hold B to stop.", m->writer->matching ? "comparing with the base" : "writing",
              (unsigned long long)(total ? done * 100 / total : 0));
     printf("\r  %-54s", line);  // as wide as the longest, to cover the last one
+    consoleUpdate(NULL);
+    return !wantsStop();
+}
+
+static bool copyStep(uint64_t done, uint64_t total) {
+    static u64 shown;
+    const u64 now = armGetSystemTick();
+    if (shown && armTicksToNs(now - shown) < 500000000ULL) return true;
+    shown = now;
+    printf("\r  reading, %llu%%. Hold B to stop.  ", (unsigned long long)(total ? done * 100 / total : 0));
     consoleUpdate(NULL);
     return !wantsStop();
 }
@@ -360,10 +383,7 @@ static bool dump(const char *name, u64 most, bool usb) {
     return true;
 }
 
-// Jamboree -----------------------------------------------------------------------------------------------------------
-//
-// The original game can't open Jamboree TV's program as the game does. If it can't be opened by its path either, the dump takes two runs:
-// the one over Jamboree TV saves its program as part 1, and the one over the original game then dumps everything with it.
+// Parts --------------------------------------------------------------------------------------------------------------
 
 static int partRead(void *ctx, uint64_t offset, void *out, size_t n) {
     u64 got = 0;
@@ -375,7 +395,7 @@ static void partName(const Content *c, char name[48]) {
     strcat(name, ".part");
 }
 
-// Opens part 1, which stays open until nsd-dump closes.
+// Opens a content's part, which stays open until nsd-dump closes.
 static bool partFind(Content *c) {
     FsFileSystem *sd = fsdevGetDeviceFileSystem("sdmc");
     char name[48], path[FS_MAX_PATH] = {0}, problem[128] = "";
@@ -426,15 +446,6 @@ static void partDelete(const Content *c) {
     if (sd && R_SUCCEEDED(fsFsDeleteFile(sd, path))) say("%s deleted\n", name);
 }
 
-// Jamboree TV's program. NULL for every other game, and for Jamboree without its Switch 2 Edition.
-static Content *jamboreeTv(void) {
-    for (uint32_t i = 0; i < g_content_count; i++) {
-        Content *c = &g_contents[i];
-        if (c->type == NsdContent_Program && c->program == JAMBOREE_TV && !olderUpdate(c->record)) return c;
-    }
-    return NULL;
-}
-
 static bool partSave(const Content *c) {
     static Out out;
     memset(&out, 0, sizeof out);
@@ -478,6 +489,20 @@ static bool partSave(const Content *c) {
     else if (error || R_FAILED(rc)) show("\nIt couldn't be saved: %s (%08X). Nothing was kept.\n", problem[0] ? problem : nsdError(error), rc);
     else say("%s, %llu bytes\n", out.path, (unsigned long long)out.end);
     return !error && R_SUCCEEDED(rc);
+}
+
+// Jamboree -----------------------------------------------------------------------------------------------------------
+//
+// The original game can't open Jamboree TV's program as the game does. If it can't be opened by its path either, the dump takes two runs:
+// the one over Jamboree TV saves its program as part 1, and the one over the original game then dumps everything with it.
+
+// Jamboree TV's program. NULL for every other game, and for Jamboree without its Switch 2 Edition.
+static Content *jamboreeTv(void) {
+    for (uint32_t i = 0; i < g_content_count; i++) {
+        Content *c = &g_contents[i];
+        if (c->type == NsdContent_Program && c->program == JAMBOREE_TV && !olderUpdate(c->record)) return c;
+    }
+    return NULL;
 }
 
 // Whether all of it can be read from the original game.
@@ -527,6 +552,163 @@ static bool savePart(const Content *tv) {
     return true;
 }
 
+// Restarting ---------------------------------------------------------------------------------------------------------
+//
+// A program whose main.npdm doesn't list the game's other ones can't read their updates. Then nsd-dump runs over each of them. Every run
+// saves what only it can read, and the last one dumps everything. HOME doesn't start them all, but a program can have the system restart
+// the game as another one that the game's control.nacp allows.
+
+#define COPY_SPARE (100ull << 20)  // to leave free next to copy32's copy
+
+static bool ofRunning(const Content *c) { return (c->program & 0xF) == (g_program & 0xF); }
+
+static bool needsProgram(const Content *c) {
+    return (c->type == NsdContent_Program || c->type == NsdContent_HtmlDocument) && g_records[c->record].key.type == NcmContentMetaType_Patch &&
+           !olderUpdate(c->record);
+}
+
+// Opens what the runs over the other programs saved.
+static void partsFind(void) {
+    for (uint32_t i = 0; i < g_content_count; i++)
+        if (needsProgram(&g_contents[i]) && !ofRunning(&g_contents[i])) partFind(&g_contents[i]);
+}
+
+// hbloader is 64-bit, so it can't run in a 32-bit program.
+static bool is32Bit(u64 program) {
+    for (uint32_t i = 0; i < g_content_count; i++)
+        if (g_contents[i].type == NsdContent_Program && g_contents[i].program == program && g_contents[i].is_32bit) return true;
+    return false;
+}
+
+// How many programs still have to run. This one counts.
+static unsigned programsLeft(void) {
+    u32 seen = 1u << (g_program & 0xF);
+    for (uint32_t i = 0; i < g_content_count; i++)
+        if (g_contents[i].denied) seen |= 1u << (g_contents[i].program & 0xF);
+    return (unsigned)__builtin_popcount(seen);
+}
+
+// The first other program that still has to run and is 32-bit or not, or 0.
+static u64 programLeft(bool bits32) {
+    for (uint32_t i = 0; i < g_content_count; i++)
+        if (g_contents[i].denied && !ofRunning(&g_contents[i]) && is32Bit(g_contents[i].program) == bits32) return g_contents[i].program;
+    return 0;
+}
+
+// What copy32's copy of a program takes on the SD card.
+static u64 copySize(u64 program) {
+    u64 need = 0;
+    for (uint32_t i = 0; i < g_content_count; i++)
+        if (needsProgram(&g_contents[i]) && g_contents[i].program == program) need += contentImageSize(&g_contents[i]);
+    return need;
+}
+
+// The most that the parts and the dump should take. A stored content is rarely bigger than it is on the console.
+static void dumpRoom(u64 copied, u64 *parts, u64 *whole) {
+    *parts = *whole = 0;
+    for (uint32_t i = 0; i < g_content_count; i++) {
+        const Content *c = &g_contents[i];
+        if (g_records[c->record].left_out) continue;
+        *whole += c->size;
+        if (needsProgram(c) && c->program != copied) *parts += c->size;
+    }
+}
+
+static void dumpName(char name[256]) {
+    char title[128], version[32];
+    const u64 id = gameName(title, version);
+    snprintf(name, 256, "%s%s[%016llX][v%s].nsd", title, title[0] ? " " : "", (unsigned long long)id, version[0] ? version : "0");
+}
+
+static void sayPart(void) {
+    const unsigned part = (unsigned)__builtin_popcount(g_restart.visited) + 1;
+    show("Part %u of %u: program %u\n\n", part < g_restart.parts ? part : g_restart.parts, g_restart.parts, (unsigned)(g_program & 0xF));
+}
+
+static void stayAwake(bool on) {
+    const Result awake = appletSetAutoSleepDisabled(on), playing = appletSetMediaPlaybackState(on);
+    say("kept awake, %d: %08X, %08X, %08X\n", on, awake, playing, appletReportUserIsActive());
+}
+
+// Saves what only this program can read, and has the game restarted as the next one. False if there is nothing left to read on the
+// screen.
+static bool restart(void) {
+    // copy32 can't show or save anything but its copy, so it runs before the others. Then nsd-dump opens over the next one.
+    const u64 copy = programLeft(true), other = programLeft(false), next = copy ? copy : other, then = other ? other : g_program;
+    const unsigned left = programsLeft();
+    if (!next || then >> 56 != 1) {
+        show("\nThis game can't be dumped yet: its programs can't read each other's updates.\n");
+        return true;
+    }
+    if (g_restart.visited >> (next & 0xF) & 1) {
+        show("\nThis game can't be dumped yet: what nsd-dump saved over program %u can't be used.\n", (unsigned)(next & 0xF));
+        return true;
+    }
+    for (uint32_t i = 0; i < g_content_count; i++) {
+        const Content *c = &g_contents[i];
+        const bool second32 = copy && is32Bit(c->program) && c->program != copy;
+        if (!c->denied || (c->program >> 56 == 1 && !second32 && gameStarts((u8)(c->program & 0xF)))) continue;
+        show("\nThis game can't be dumped yet. Program %u's update can only be read while that\n"
+             "program runs. %s\n", (unsigned)(c->program & 0xF),
+             c->program >> 56 != 1 ? "nsd-dump can only start Switch programs so far."
+             : second32            ? "nsd-dump can only copy one 32-bit program so far."
+                                   : "The game doesn't let the console start it.");
+        return true;
+    }
+    const u64 space = cardSpace(), copied = copy ? copySize(copy) : 0;
+    u64 parts, whole;
+    dumpRoom(copy, &parts, &whole);
+    say("needs %llu bytes for copies, %llu for parts and %llu for the dump, of %llu\n", (unsigned long long)copied, (unsigned long long)parts,
+        (unsigned long long)whole, (unsigned long long)space);
+    if (copy && space < copied + COPY_SPARE) {
+        show("\nThe SD card needs %.1f GB of free space for a copy that is deleted again. It has\n%.1f GB.\n", (copied + COPY_SPARE) / 1e9, space / 1e9);
+        return true;
+    }
+    if (!g_resumed) {
+        char name[256], path[320];
+        struct stat st;
+        dumpName(name);
+        snprintf(path, sizeof path, OUT "/%s", name);
+        show("\n%s\n\n"
+             "This game has %u programs. Each one's update can only be read while that program\n"
+             "runs. nsd-dump will restart the game as each of them. You don't have to press\n"
+             "anything in between.\n\n"
+             "Don't close the game until it is done. You can hold B to stop it.\n\n"
+             "This needs up to %.1f GB on the SD card while it runs. A dump to a USB drive\n"
+             "still needs up to %.1f GB there. The SD card has %.1f GB free.\n",
+             name, left, (copied + parts + whole) / 1e9, (copied + parts) / 1e9, space / 1e9);
+        if (!stat(path, &st)) show("\nThis game is already dumped to the SD card. Dumping it there again replaces that\nfile.\n");
+        show("\nPress A to dump it to the SD card, X for a USB drive, or + to go back.\n\n");
+        const u64 down = waitFor(HidNpadButton_A | HidNpadButton_X | HidNpadButton_Plus);
+        if (!(down & (HidNpadButton_A | HidNpadButton_X))) return false;
+        g_restart.usb = !(down & HidNpadButton_A);
+        g_restart.parts = left;
+        sayPart();
+    }
+    stayAwake(true);
+    bool saved = true;
+    for (uint32_t i = 0; saved && i < g_content_count; i++) {
+        Content *c = &g_contents[i];
+        if (!needsProgram(c) || !ofRunning(c) || g_records[c->record].left_out) continue;
+        show("Saving program %u's %s\n", (unsigned)(c->program & 0xF), c->type == NsdContent_Program ? "update" : "manual");
+        saved = partFind(c) || partSave(c);
+    }
+    stayAwake(false);
+    if (!saved) return true;
+    g_restart.visited |= 1u << (g_program & 0xF);
+    g_restart.next = (uint8_t)((copy ? then : next) & 0xF);
+    g_start = (Start){.program = next, .copy = copy != 0};
+    if (copy) {
+        g_restart.visited |= 1u << (copy & 0xF);
+        g_restart.copied = true;
+        for (uint32_t i = 0; i < g_content_count; i++)
+            if (needsProgram(&g_contents[i]) && g_contents[i].type == NsdContent_HtmlDocument && g_contents[i].program == copy) g_start.manual = true;
+    }
+    show("\nRestarting the game as program %u.\n", (unsigned)(next & 0xF));
+    if (copy) show("Copying %.1f GB of its files (this may take a while).\n", copied / 1e9);  // this stays on the screen during the copy
+    return true;
+}
+
 // Checking -----------------------------------------------------------------------------------------------------------
 
 // A content that isn't an update is at least as big as its sections and their hashes, which take 32 bytes for each 16 KiB. What is left
@@ -570,7 +752,7 @@ static uint32_t programsWithSameCode(void) {
     return bad;
 }
 
-typedef enum { Check_Failed, Check_Part, Check_Whole } CheckResult;
+typedef enum { Check_Failed, Check_Denied, Check_Whole } CheckResult;
 
 // Opens everything once, so that a game that can't be dumped is known before anything is written.
 static CheckResult check(u64 *most) {
@@ -590,7 +772,7 @@ static CheckResult check(u64 *most) {
                 repacked++;
             }
             if (c->part) {
-                say("  from part 1, %llu bytes\n", (unsigned long long)c->part->entry.size);
+                say("  from its part, %llu bytes\n", (unsigned long long)c->part->entry.size);
                 *most += c->part->entry.size;
                 continue;
             }
@@ -634,12 +816,13 @@ static CheckResult check(u64 *most) {
     for (uint32_t i = 0; i < g_content_count; i++)
         if (g_contents[i].type == NsdContent_Program) modFolder(g_contents[i].program);
     bad += programsWithoutRomFs() + programsWithSameCode();
+    // What else can't be read may be readable from another program too. Part 1 of Jamboree has to be all there is to do from this one.
+    if (denied && (!bad || g_program != JAMBOREE_TV) && !repacked && !modCount() && !modIsRunning()) return Check_Denied;
     if (bad) show("\nThis game can't be dumped yet: %u of its contents can't be read.\n", (unsigned)bad);
     if (repacked) show("\nThis game can't be dumped. A homebrew installer made it from another dump, and may have changed it.\n");
     if (modCount()) show("\nTurn these off, then close the game and start it again.\n");
     else if (modIsRunning()) show("\nThis game was started with a mod on. Close the game and start it again.\n");
-    if (bad || repacked || modCount() || modIsRunning()) return Check_Failed;
-    return denied ? Check_Part : Check_Whole;
+    return bad || denied || repacked || modCount() || modIsRunning() ? Check_Failed : Check_Whole;
 }
 
 // The USB drive ------------------------------------------------------------------------------------------------------
@@ -699,11 +882,20 @@ static bool run(void) {
         sayPartOne();
         return true;
     }
+    if (!tv) partsFind();
+    if (g_resumed) sayPart();
+    if (g_restart.copied) {
+        copiedLog();
+        if (!copiedOpen()) {
+            show("This game can't be dumped yet: its 32-bit program couldn't be copied. The log says\nmore.\n");
+            return true;
+        }
+    }
     if (final) show("\nGood afternoon, Mario Party! This is the second and final step! This dump will\nbe the real dump.\n\n");
     show("Checking %u contents...\n", (unsigned)g_content_count);
     u64 most = 0;
     const CheckResult checked = check(&most);
-    if (checked == Check_Part && tv) return savePart(tv);
+    if (checked == Check_Denied) return tv && g_program == JAMBOREE_TV ? savePart(tv) : restart();
     if (checked != Check_Whole) return true;
     for (uint32_t i = 0; i < g_record_count; i++) {
         const Record *r = &g_records[i];
@@ -713,38 +905,47 @@ static bool run(void) {
              : olderUpdate(i) ? ": left out. The console can't read it next to the newer one."
                               : ": left out. The console only keeps what its update doesn't replace.");
     }
-    char title[128], version[32], name[256], path[320];
+    char name[256], path[320];
     struct stat st;
-    const u64 id = gameName(title, version);
-    snprintf(name, sizeof name, "%s%s[%016llX][v%s].nsd", title, title[0] ? " " : "", (unsigned long long)id, version[0] ? version : "0");
+    dumpName(name);
     show("\n%s\n", name);
     snprintf(path, sizeof path, OUT "/%s", name);
-    s64 space = 0;
-    FsFileSystem *sd = fsdevGetDeviceFileSystem("sdmc");
-    if (sd) fsFsGetFreeSpace(sd, "/", &space);
-    show("The dump takes %.1f GB at most. The SD card has %.1f GB free.\n", most / 1e9, space / 1e9);
+    show("The dump takes %.1f GB at most. The SD card has %.1f GB free.\n", most / 1e9, cardSpace() / 1e9);
     if (!stat(path, &st)) show("This game is already dumped there. Dumping it again replaces that file.\n");
-    bool usb = false;
-    while (!usb) {
+    const bool chosen = g_resumed && !g_restart.usb;  // before the first restart
+    bool usb = g_resumed && g_restart.usb && usbChosen(name);
+    while (!usb && !chosen) {
         show("\nPress A to dump it to the SD card, X for a USB drive, or + to go back.\n\n");
         const u64 down = waitFor(HidNpadButton_A | HidNpadButton_X | HidNpadButton_Plus);
         if (!down || (down & HidNpadButton_Plus)) return false;
         if (down & HidNpadButton_A) break;
         usb = usbChosen(name);
     }
-    const Result awake = appletSetAutoSleepDisabled(true), playing = appletSetMediaPlaybackState(true);
-    say("kept awake: %08X, %08X, %08X\n", awake, playing, appletReportUserIsActive());
+    stayAwake(true);
+    if (copiedProgram()) {
+        show("Checking program %u's copy\n", (unsigned)(copiedProgram() & 0xF));
+        const bool intact = copiedIntact(copyStep);
+        printf("\r                                                        \r");
+        if (!intact) {
+            show("\nIt was stopped or the copy is damaged. Nothing was kept.\n");
+            stayAwake(false);
+            return true;
+        }
+    }
     const bool dumped = dump(name, most, usb);
     if (dumped && usb) show("You can unplug the drive.\n");
     if (dumped && final) show("\nCongrats!! Now the real party can start! This is the only game we know of that\nis this way.\n");
+    bool parts = false;
+    for (uint32_t i = 0; i < g_content_count; i++) parts |= g_contents[i].part != NULL;
+    if (!dumped && parts) show("What the other programs saved is still in /switch/nsd-dump. The next try uses it.\n");
     partsClose();
-    if (dumped && tv) partDelete(tv);
-    appletSetMediaPlaybackState(false);
-    appletSetAutoSleepDisabled(false);
+    for (uint32_t i = 0; dumped && i < g_content_count; i++)
+        if (&g_contents[i] == tv || (!tv && needsProgram(&g_contents[i]))) partDelete(&g_contents[i]);
+    stayAwake(false);
     return true;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
     consoleInit(NULL);
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     padInitializeAny(&g_pad);
@@ -755,20 +956,46 @@ int main(void) {
     snprintf(path, sizeof path, OUT "/%016llx.txt", (unsigned long long)g_program);
     g_log = fopen(path, "w");
     show("nsd-dump %s\n\n", APP_VERSION);
-    const u32 hos = hosversionGet();
-    say("program %016llx, firmware %u.%u.%u\n", (unsigned long long)g_program, HOSVER_MAJOR(hos), HOSVER_MINOR(hos), HOSVER_MICRO(hos));
+    say("program %016llx\n", (unsigned long long)g_program);
 
-    const bool wait = run();
+    g_self = argc > 0 ? argv[0] : NULL;
+    say("run from %s\n", g_self ? g_self : "an unknown path");
+    const bool clean = restartClean(g_program);
+    g_resumed = restartResumed(g_self, g_program, &g_restart);
+    if (!clean) show("nsd-dump's loader can't be deleted from the game's folder in /kaihen/contents.\nDelete that folder before you play this game.\n");
+    const bool wait = clean ? run() : true;
     partsClose();
+    copiedClose();
     driveClose();
     hsClose();
     consoleClose();
     say("end\n");
     if (g_log) fclose(g_log);
+    g_log = NULL;
+    if (g_start.program) {
+        g_log = fopen(path, "a");
+        char problem[128];
+        const bool placed = restartPlace(g_self, &g_start, &g_restart, problem);
+        if (!placed) show("The game can't be restarted: %s.\n", problem);
+        else say("restarting the game as its program %u\n", (unsigned)(g_start.program & 0xF));
+        if (g_log) fclose(g_log);
+        g_log = NULL;
+        if (placed) {
+            const Result rc = appletExecuteProgram((s32)(g_start.program & 0xF), NULL, 0);  // it only returns if it fails
+            g_log = fopen(path, "a");
+            show("The game couldn't be restarted (%08X).\n", rc);
+            restartClean(g_program);
+            if (g_log) fclose(g_log);
+            g_log = NULL;
+        }
+    }
+    restartDone();
+    const bool alone = g_self && !strcmp(g_self, RESTART_COPY);  // without hbmenu to go back to
     if (wait) {
-        printf("\nPress + to go back to hbmenu.\n");
+        printf(alone ? "\nPress + to close the game.\n" : "\nPress + to go back to hbmenu.\n");
         waitFor(HidNpadButton_Plus);
     }
+    if (alone) __nx_applet_exit_mode = 1;
     consoleExit(NULL);
     return 0;
 }

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Finds the running game's contents and opens each one decrypted.
+#include "copied.h"
 #include "dump.h"
 #include "name.h"
+#include "restart.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -245,6 +247,11 @@ static bool addFiles(Opened *o, FsFileSystem *fs, uint32_t index, Content *code,
             return false;
         }
         o->files[o->file_count++] = data;
+        if (code && isLoader(data, size)) {
+            snprintf(problem, 128, "its %.64s was replaced with a homebrew loader", name);
+            return false;
+        }
+        if (code && !strcmp(name, "main.npdm") && size > 0xC) code->is_32bit = !(data[0xC] & 1);
         const bool module = code && size >= 0x60 && !memcmp(data, "NSO", 3);
         const char slot = code && !strncmp(name, "subsdk", 6) ? name[6] : 0;
         if (slot && addedByKaihen(data, size)) {
@@ -592,18 +599,71 @@ static bool openUnchanged(const Content *c, uint64_t size, FsStorage *out, NsdSo
     return false;
 }
 
+bool contentIsNew(const Content *c) {
+    for (uint32_t i = 0; i < g_content_count; i++) {
+        const Content *b = &g_contents[i];
+        if (g_records[b->record].key.type == NcmContentMetaType_Application && b->type == c->type && b->id_offset == c->id_offset) return false;
+    }
+    return true;
+}
+
+// The system only puts a running program's updated manual together.
+static bool manualDenied(Opened *o, const Content *c) {
+    o->denied = (c->program & 0xF) != (g_program & 0xF) && !olderUpdate(c->record);
+    return false;
+}
+
+static bool buildingWorks(void);
+
+u64 contentImageSize(const Content *c) {
+    FsStorage alone;
+    s64 size = 0;
+    if (R_FAILED(openImage(c, c->type == NsdContent_Program ? TYPE_ROM : TYPE_MANUAL, &alone))) return 0;
+    fsStorageGetSize(&alone, &size);
+    fsStorageClose(&alone);
+    return (u64)size;
+}
+
+// A 32-bit program's update, which copy32 copied while the program ran.
+static bool addCopied(Opened *o, const Content *c, uint32_t index, char problem[128]) {
+    NsdSource image;
+    const u64 want = contentImageSize(c);
+    if (c->type == NsdContent_Program) {
+        if (!copiedRomFs(&image)) return snprintf(problem, 128, "its copy can't be opened"), false;
+        if (want ? want != image.size : modLayout(&image)) modRunning();
+    } else {
+        uint8_t *built = NULL;
+        uint64_t size = 0;
+        if (!copiedManual(&built, &size)) return snprintf(problem, 128, "it wasn't copied"), false;
+        o->files[o->file_count++] = built;
+        image = (NsdSource){memoryRead, built, size};
+        if (want && want != size) return snprintf(problem, 128, "its image has the wrong size"), false;
+        if (!buildingWorks()) return snprintf(problem, 128, "its image can't be built from its files"), false;
+    }
+    say("    copied: %llu bytes of %llu\n", (unsigned long long)image.size, (unsigned long long)want);
+    const int checked = nsdRomFsCheck(&image);
+    if (checked) return snprintf(problem, 128, "its copied RomFS isn't whole: %s", nsdError(checked)), false;
+    o->input.sections[o->input.section_count++] = (NsdSectionInput){.kind = NsdKind_RomFs, .index = index, .image = image};
+    return true;
+}
+
 static bool addImage(Opened *o, const Content *c, uint32_t index, char problem[128]) {
     static const u32 types[] = {0, TYPE_ROM, TYPE_DATA, TYPE_CONTROL, TYPE_MANUAL, TYPE_MANUAL};
     const uint8_t record = g_records[c->record].key.type;
     Result rc;
+    if (record == NcmContentMetaType_Patch && c->program == copiedProgram() && !olderUpdate(c->record) &&
+        (c->type == NsdContent_Program || c->type == NsdContent_HtmlDocument)) return addCopied(o, c, index, problem);
     if (c->type == NsdContent_Program && record == NcmContentMetaType_Patch) {
         rc = olderUpdate(c->record) ? openOlder(c, &o->image) : openRunning(c, &o->image);
-        // Jamboree TV's program is only in the update, so its content has a whole RomFS and not a patch.
-        if (VALUE(rc) == NOT_ALLOWED && c->program == JAMBOREE_TV) {
+        // The running program can read another one as the game only if its main.npdm lists it. A program that is only in the update
+        // has a whole RomFS and not a patch, so it can be opened without that. Others have to run.
+        const bool denied = VALUE(rc) == NOT_ALLOWED && c->program != g_program;
+        if (denied && contentIsNew(c)) {
             say("    as the game: %08X\n", rc);
             rc = openImage(c, TYPE_ROM, &o->image);
             say("    by its path: %08X\n", rc);
         }
+        o->denied = denied && R_FAILED(rc);
     } else if (c->type == NsdContent_Data && record == NcmContentMetaType_DataPatch) {
         rc = openAddOnUpdate(c, &o->image);
     } else {
@@ -612,8 +672,7 @@ static bool addImage(Opened *o, const Content *c, uint32_t index, char problem[1
     }
     if (VALUE(rc) == NO_SECTION && c->type == NsdContent_Program) return true;
     const bool updatedManual = c->type == NsdContent_HtmlDocument && record == NcmContentMetaType_Patch;
-    if (VALUE(rc) == NO_KEY && updatedManual) return addUpdatedManual(o, c, 0, problem);
-    o->denied = VALUE(rc) == NOT_ALLOWED && c->type == NsdContent_Program && c->program == JAMBOREE && g_program == JAMBOREE_TV;
+    if (VALUE(rc) == NO_KEY && updatedManual) return addUpdatedManual(o, c, 0, problem) || manualDenied(o, c);
     if (R_FAILED(rc)) return snprintf(problem, 128, "%s (%08X)", VALUE(rc) == NO_KEY ? "the console didn't give its key" : "its RomFS can't be opened", rc), false;
     o->has_image = true;
     NsdSource image = {0};
@@ -625,7 +684,7 @@ static bool addImage(Opened *o, const Content *c, uint32_t index, char problem[1
         const uint64_t want = image.size;
         fsStorageClose(&o->image);
         o->has_image = openUnchanged(c, want, &o->image, &image);
-        if (!o->has_image) return addUpdatedManual(o, c, want, problem);
+        if (!o->has_image) return addUpdatedManual(o, c, want, problem) || manualDenied(o, c);
         checked = nsdRomFsCheck(&image);
     }
     if (checked) {
@@ -1021,7 +1080,8 @@ static bool readNacp(const Content *c, unsigned alternative, uint8_t nacp[NACP_S
     return ok;
 }
 
-u64 gameName(char name[128], char version[32]) {
+// The control.nacp the system uses for the game, and the ID the game goes by. False if it can't be read.
+static bool gameNacp(uint8_t nacp[NACP_SIZE], u64 *game) {
     // A game that runs as a Switch 2 program goes by that program's ID, as an update can make a Switch game one.
     u64 application = 0, id = 0;
     for (uint32_t i = 0; i < g_record_count; i++)
@@ -1038,20 +1098,37 @@ u64 gameName(char name[128], char version[32]) {
         const int score = 4 * (c->program == id) + 2 * (g_records[c->record].key.type == NcmContentMetaType_Patch) + !olderUpdate(c->record);
         if (score > best) best = score, control = c;
     }
-    static uint8_t nacp[NACP_SIZE], other[NACP_SIZE];
-    name[0] = version[0] = 0;
-    if (!control || !readNacp(control, 0, nacp)) return id;
-    nameFromNacp(nacp, name, version);
-    // Owning an add-on can change the name, as a Switch 2 Edition's upgrade does.
+    *game = id;
+    static uint8_t other[NACP_SIZE];
+    if (!control || !readNacp(control, 0, nacp)) return false;
+    // Owning an add-on can give it another one. A Switch 2 Edition's upgrade does.
     for (unsigned k = 0; k < 8; k++) {
         const u32 index = nacpAlternative(nacp, k);
         bool owned = false;
         for (uint32_t i = 0; index && i < g_record_count; i++)
             owned |= g_records[i].key.type == NcmContentMetaType_AddOnContent && g_records[i].key.id == application + 0x1000 + index;
         if (!owned || !readNacp(control, k + 1, other)) continue;
-        nameFromNacp(other, name, version);
+        memcpy(nacp, other, NACP_SIZE);
         break;
     }
+    return true;
+}
+
+bool gameStarts(uint8_t program) {
+    static uint8_t nacp[NACP_SIZE];
+    u64 id;
+    if (!gameNacp(nacp, &id)) return false;
+    const u32 programs = nacpPrograms(nacp);
+    say("programs that can be started: %#x\n", programs);
+    return !programs || (program < 32 && programs >> program & 1);
+}
+
+u64 gameName(char name[128], char version[32]) {
+    static uint8_t nacp[NACP_SIZE];
+    u64 id;
+    name[0] = version[0] = 0;
+    if (!gameNacp(nacp, &id)) return id;
+    nameFromNacp(nacp, name, version);
     say("name: %s, version %s, %016llx\n", name, version, (unsigned long long)id);
     return id;
 }

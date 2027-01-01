@@ -22,7 +22,8 @@ static int check(Part *p, const NsdId *id, uint64_t raw_size, const uint8_t pref
     if (rc) return rc;
 
     const NcdSection *code = &p->ncd.sections[0];
-    if (!p->ncd.section_count || code->index || code->kind != NsdKind_Pfs0) return NSD_DAMAGED;
+    if (!p->ncd.section_count || code->index) return NSD_DAMAGED;
+    if (code->kind != NsdKind_Pfs0) return p->ncd.section_count == 1 && p->pfs0.count == 1 ? NSD_OK : NSD_DAMAGED;  // not a program
     NsdPfs0 files;
     if ((rc = nsdPfs0Open(&code->image, &files))) return rc;
     rc = NSD_DAMAGED;

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-// Part 1 of Super Mario Party Jamboree's dump: Jamboree TV's program, which can only be read while it runs. The file is a PFS0 with the
-// program's entry exactly as an NSD holds it, and its code info if it has one.
+// Some contents can only be read while their program runs. The run over that program saves each of them in a file of its own. It is a PFS0
+// with the content's entry exactly as an NSD holds it. A program's code info is in it too if it has one.
 #pragma once
 
 #include "../../lib/nsd.h"
@@ -11,7 +11,7 @@ typedef struct {
     NsdSlice slice;
     NsdSource entry;  // to give nsdWriterCopy
     Ncd ncd;
-    uint8_t build[32];  // its main module's build ID
+    uint8_t build[32];  // a program's main module's build ID
     bool has_code_info;
     uint8_t code_info[NSD_CODE_INFO_SIZE];
 } Part;

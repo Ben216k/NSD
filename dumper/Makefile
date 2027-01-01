@@ -217,6 +217,28 @@ $(OUTPUT).elf	:	$(OFILES)
 # It has the version in it.
 main.o	:	$(TOPDIR)/Makefile
 
+# The hbloader for restarting a game. It is upstream's source with one path replaced, so it opens nsd-dump's copy and not hbmenu.
+HBLOADER	:=	$(TOPDIR)/../third_party/ounce-hbloader/switch2
+RESTART_COPY	:=	$(shell sed -n 's/^.define RESTART_COPY "\(.*\)".*/\1/p' $(TOPDIR)/source/restart.h)
+
+loader.nso	:	$(wildcard $(HBLOADER)/*) $(TOPDIR)/source/restart.h $(TOPDIR)/Makefile
+	@rm -fr hbloader && mkdir -p hbloader && cp -R $(HBLOADER) hbloader/
+	@sed -i.bak 's|"sdmc:/hbmenu.nro"|"$(RESTART_COPY)"|' hbloader/switch2/clean_main.cpp
+	@grep -q '"$(RESTART_COPY)"' hbloader/switch2/clean_main.cpp
+	@env -u MAKEFLAGS -u MAKELEVEL $(MAKE) --no-print-directory -s -C hbloader/switch2 -f Makefile.clean
+	@cp hbloader/build/clean/main $@
+
+# copy32 runs in 32-bit programs, so it needs a 32-bit compiler: devkitARM's or any other arm-none-eabi-gcc.
+COPY32		:=	$(TOPDIR)/copy32
+ARM32_PREFIX	?=	$(if $(wildcard $(DEVKITPRO)/devkitARM/bin/arm-none-eabi-gcc),$(DEVKITPRO)/devkitARM/bin/)arm-none-eabi-
+
+copy32.nso	:	$(wildcard $(COPY32)/*) $(TOPDIR)/Makefile
+	@$(ARM32_PREFIX)gcc -marm -march=armv8-a -mfloat-abi=soft -mno-unaligned-access -ffreestanding -fno-builtin -fPIE -fvisibility=hidden \
+		-Os -Wall -Wextra -nostdlib -static -Wl,--build-id=none -T $(COPY32)/copy32.ld $(COPY32)/start.S $(COPY32)/copy32.c -lgcc -o copy32.elf
+	@$(ARM32_PREFIX)objcopy -O binary copy32.elf $@
+
+restart.o	:	loader.nso copy32.nso
+
 $(OFILES_SRC)	: $(HFILES_BIN)
 
 #---------------------------------------------------------------------------------

@@ -280,6 +280,7 @@ static void clean(const char *text, char *out, size_t room) {
 #define FORMAT_AT 0x3215
 #define ALTERNATIVES_AT 0x3448
 #define ALTERNATIVES 8
+#define PROGRAMS_AT 0x34D4
 
 void nameFromNacp(const uint8_t nacp[NACP_SIZE], char name[128], char version[32]) {
     name[0] = 0;
@@ -319,4 +320,9 @@ uint32_t nacpAlternative(const uint8_t nacp[NACP_SIZE], unsigned which) {
     const uint8_t *p = nacp + ALTERNATIVES_AT, *entry = p + 8 + 16 * (size_t)which;
     if (which >= ALTERNATIVES || which >= p[8 + 16 * ALTERNATIVES] || !p[which]) return 0;
     return entry[8] | (uint32_t)entry[9] << 8;
+}
+
+uint32_t nacpPrograms(const uint8_t nacp[NACP_SIZE]) {
+    const uint8_t *p = nacp + PROGRAMS_AT;
+    return p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
 }

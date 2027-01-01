@@ -39,7 +39,7 @@ The number it advertises for potential storage space is usually about double tha
 
 The only real limitation is that it can't dump cartridge Switch 1 updates while the Switch 2 update is installed. Splatoon 3 (digital, Switch 2) also can't dump its base game, because it doesn't exist on the console.
 
-**To build:** `make -C dumper` (requires devkitPro and ounce-devkit)
+**To build:** `make -C dumper` (requires devkitPro, ounce-devkit, and a 32-bit ARM compiler like devkitARM or any `arm-none-eabi-gcc`)
 
 ### `nsdtool`
 
@@ -101,7 +101,7 @@ NSD is licensed under the MIT License ([LICENSE](LICENSE)), with the exemption b
 Exemptions:
 - [Nintendo](https://github.com/Nintendo) is exempt from MIT licensing and may (at its option) instead license any source code authored for NSD under the Zero-Clause BSD license.
 
-Third Party Licenses: [zstd](third_party/zstd/LICENSE), [FatFs](third_party/fatfs/LICENSE).
+Third Party Licenses: [zstd](third_party/zstd/LICENSE), [FatFs](third_party/fatfs/LICENSE), [ounce-hbloader](third_party/ounce-hbloader/LICENSE.md).
 
 This repository does not endorse or tolerate piracy of any kind. Sharing or distributing copyrighted software content, like NSD files are designed to hold, is illegal. NSD is intended solely for personal game archives.
 

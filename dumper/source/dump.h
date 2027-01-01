@@ -10,7 +10,7 @@
 #define MAX_CONTENTS 2048
 // An update's content that changes nothing is a patch of this size. Its image is the base's.
 #define EMPTY_PATCH 66048
-// Super Mario Party Jamboree is the only game whose two programs can't read each other's update as the game.
+// Super Mario Party Jamboree's two programs can't read each other's update, and the original game starts the other from its menu.
 #define JAMBOREE 0x0100965017338000ULL     // the original game, which HOME starts
 #define JAMBOREE_TV 0x0400965017338001ULL  // the Switch 2 program, which the original game starts
 
@@ -29,8 +29,9 @@ typedef struct {
     uint8_t sections;   // a bit for each section it was found to have
     uint8_t build[32];  // its main module's build ID
     uint8_t *code_info;  // of a program, or NULL if the console has none for it
-    bool denied;  // Jamboree's original program, which Jamboree TV can't read
-    Part *part;   // Jamboree TV's program, as the run over it saved it, or NULL
+    bool is_32bit;  // of a program whose code was opened
+    bool denied;    // it can only be read while its program runs
+    Part *part;     // what the run over its program saved, or NULL
 } Content;
 
 extern Record g_records[MAX_RECORDS];
@@ -70,12 +71,18 @@ uint32_t findApplications(u64 *ids, uint32_t most);
 void contentsForget(void);
 typedef enum { CodeInfo_Read, CodeInfo_NotNeeded, CodeInfo_Failed } CodeInfoResult;
 CodeInfoResult codeInfoRead(Content *c, char problem[128]);
+// The size of a content's whole RomFS, or 0 if the console doesn't give it.
+u64 contentImageSize(const Content *c);
+// Whether the program it is of is only in an update. Then it isn't a patch.
+bool contentIsNew(const Content *c);
 // Whether a content's raw bytes are the ones its ID was made from. It reads all of them.
 bool contentOriginal(const Content *c);
 // Whether a record is an update, but not the one the game runs with. A cartridge can have one of its own.
 bool olderUpdate(uint32_t record);
 // The game's name and version, for a file name, and the ID it goes by. The name can be empty.
 u64 gameName(char name[128], char version[32]);
+// Whether the system can start the game's program with this index.
+bool gameStarts(uint8_t program);
 const char *contentName(uint8_t type);
 const char *recordName(uint8_t type);
 extern u64 g_read_ticks, g_read_bytes;
