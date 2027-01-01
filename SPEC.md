@@ -480,6 +480,52 @@ differ in those, as on Switch, where they are encrypted differently.
 
 A list of known dumps is a list of these. `nsdtool hash` prints them, and `nsdtool compare` compares two files.
 
+## Optional Extensions (Streaming & v1.1)
+
+These extensions are opt-in and never enabled by default `nsdtool pack`, preserving byte-identical v1 dumps.
+
+### 1. v1-Compatible Writer Optimizations
+
+The following produce 100% standard v1 NSD files readable by any existing v1 implementation:
+
+- **Store-only (`--store` / `-l 0`):** Writes every block uncompressed (`stored == decompressed`). Eliminates CPU decompression overhead on handheld targets and enables direct single-span byte-slice mounting of RomFS images.
+- **Compressibility threshold (`--min-savings <pct>`):** Skips compressing a block unless compressed size shrinks by at least `<pct>%`. Avoids spending CPU to decompress nearly-incompressible encrypted/Oodle/media blocks for minimal disk savings.
+- **Switch 2 streaming preset (`--preset switch2`):** Selects `-b 16` (64 KiB blocks for 4x lower random-seek amplification), `--min-savings 8`, and `--manifest`.
+- **Boot-order RomFS layout (`--file-order <path>`):** Places listed file paths sequentially at offset `0x200` of a RomFS image while keeping standard v1 hash and metadata tables intact.
+
+### 2. Optional Outer PFS0 Metadata Entries
+
+- **`nsd.manifest` (`NSDMAN01`):** Optional fast-scan manifest enabling launchers to identify title ID, version, platform, flags, and record list in a single small read without decompressing every `.cnmt.ncd`. Header (`0x28` bytes):
+  - `0x00..0x07`: `"NSDMAN01"`
+  - `0x08..0x0B`: version (`1`)
+  - `0x0C..0x0F`: `record_count`
+  - `0x10..0x17`: `primary_title_id`
+  - `0x18..0x1B`: `primary_version`
+  - `0x1C..0x1F`: `npdm_sysres` (or 0)
+  - `0x20`: `platform` (0 Switch, 1 Switch 2), `0x21`: `flags` (bit 0 = has Switch 2 content, bit 1 = has add-on content), `0x22..0x27`: reserved (0)
+  - Followed by `record_count` × `0x20`-byte entries: `title_id` (8), `app_title_id` (8), `version` (4), `type` (1), `platform` (1), `reserved` (2), `content_mask` (8).
+- **`<content id>_s<section index>.chash` (`NCZCHASH`):** Optional per-chunk SHA-256 table enabling parallel multi-core or GPU verification of multi-gigabyte sections. Header (`0x40` bytes):
+  - `0x00..0x07`: `"NCZCHASH"`
+  - `0x08..0x0B`: version (`1`)
+  - `0x0C..0x0F`: `section_index`
+  - `0x10..0x13`: `chunk_size` (power of 2, 16 KiB to 4 MiB; default 1 MiB)
+  - `0x14..0x17`: `chunk_count`
+  - `0x18..0x1F`: `section_size`
+  - `0x20..0x3F`: `root_sha256` (SHA-256 of the `chunk_count × 32` chunk hash table)
+  - `0x40..`: `chunk_count` × 32-byte SHA-256 digests of each decoded section chunk.
+
+### 3. Opt-in `NCZBLOCK` Version 3 (LZ4 / Hybrid / Sparse-Zero Blocks)
+
+Strict v1 readers continue to require `version == 2` and `type == 1`. Writers opting into `--codec lz4` or `--codec hybrid` emit `NCZBLOCK` `version == 3`:
+
+- `type == 2`: LZ4 raw blocks + raw + sparse zero
+- `type == 3`: Hybrid per-block Zstd / LZ4 / raw / sparse zero
+- Each 32-bit entry in `sizes[]` packs a 2-bit tag in bits `31..30` and the stored byte length in bits `29..0`:
+  - `0` (`ZSTD`): Zstd frame (`1 <= stored <= decompressed`)
+  - `1` (`LZ4`): Raw LZ4 block (`1 <= stored <= decompressed`)
+  - `2` (`ZERO`): All-zero block (`stored == 0`, zero bytes stored on disk)
+  - `3` (`RAW`): Uncompressed block (`stored == decompressed`)
+
 ## References
 
 - [NSZ and NCZ](https://github.com/nicoboss/nsz/blob/master/docs/formats.md)

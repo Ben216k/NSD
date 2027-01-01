@@ -427,5 +427,157 @@ class Format(unittest.TestCase):
                 self.assertTrue(quiet, f"byte {at:#x} changed unnoticed")
 
 
+    def test_store_and_min_savings(self):
+        base_hashes = run("hash", self.nsd).stdout
+        store_nsd = self.dir / "store.nsd"
+        r = run("pack", self.dir / "loose", store_nsd, "--store", "-b", 16)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(run("verify", store_nsd).returncode, 0)
+        self.assertEqual(run("hash", store_nsd).stdout, base_hashes)
+        # Every block in a --store NSD must be stored uncompressed (stored == want).
+        for name, ncd in read_pfs0(store_nsd.read_bytes()).items():
+            if not name.endswith(".ncd"):
+                continue
+            count = struct.unpack_from("<Q", ncd, 0x4008)[0]
+            at = 0x4040 + 64 * count
+            magic, ver, kind, _, exp, blocks, size = struct.unpack_from("<8sBBBBIQ", ncd, at)
+            self.assertEqual((magic, ver, kind, exp), (b"NCZBLOCK", 2, 1, 16))
+            sizes = struct.unpack_from(f"<{blocks}I", ncd, at + 24)
+            for i, stored in enumerate(sizes):
+                self.assertEqual(stored, min(1 << exp, size - (i << exp)))
+
+        ms_nsd = self.dir / "min_savings.nsd"
+        r = run("pack", self.dir / "loose", ms_nsd, "--min-savings", 8, "-b", 16)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(run("verify", ms_nsd).returncode, 0)
+        self.assertEqual(run("hash", ms_nsd).stdout, base_hashes)
+        self.assertLess(ms_nsd.stat().st_size, store_nsd.stat().st_size)
+
+    def test_preset_switch2_and_manifest(self):
+        sw2 = self.dir / "sw2.nsd"
+        r = run("pack", self.dir / "loose", sw2, "--preset", "switch2")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(run("verify", sw2).returncode, 0)
+        self.assertEqual(run("hash", sw2).stdout, run("hash", self.nsd).stdout)
+        entries = read_pfs0(sw2.read_bytes())
+        self.assertIn("nsd.manifest", entries)
+        man = entries["nsd.manifest"]
+        magic, ver, rec_cnt, ptid, pver, sysres, plat, flags, r0, r1 = struct.unpack_from("<8sIIQIIBBHI", man, 0)
+        self.assertEqual((magic, ver, r0, r1), (b"NSDMAN01", 1, 0, 0))
+        self.assertEqual(rec_cnt, 4)
+        self.assertEqual(ptid, APP)
+        self.assertEqual(pver, 65536)
+        self.assertEqual(len(man), 0x28 + 0x20 * rec_cnt)
+        self.assertIn("manifest", run("info", sw2).stdout)
+
+    def test_chash_and_corruption(self):
+        ch_nsd = self.dir / "chash.nsd"
+        r = run("pack", self.dir / "loose", ch_nsd, "--chash", "-b", 16)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(run("verify", ch_nsd).returncode, 0)
+        entries = read_pfs0(ch_nsd.read_bytes())
+        chashes = [k for k in entries if k.endswith(".chash")]
+        self.assertGreaterEqual(len(chashes), 1)
+        for name in chashes:
+            buf = entries[name]
+            magic, ver, sec_idx, chunk_sz, chunk_cnt, sec_sz, root = struct.unpack_from("<8sIIIIQ32s", buf, 0)
+            self.assertEqual((magic, ver, chunk_sz), (b"NCZCHASH", 1, 0x100000))
+            self.assertEqual(len(buf), 0x40 + 32 * chunk_cnt)
+            self.assertEqual(hashlib.sha256(buf[0x40:]).digest(), root)
+        # Corrupting a byte inside a chash digest must be caught by verify.
+        raw = bytearray(ch_nsd.read_bytes())
+        pos = raw.index(b"NCZCHASH")
+        raw[pos + 0x40] ^= 0x01
+        bad = self.dir / "chash_bad.nsd"
+        bad.write_bytes(raw)
+        self.assertEqual(run("verify", bad).returncode, 1)
+
+    def test_v3_lz4_and_hybrid(self):
+        base_hashes = run("hash", self.nsd).stdout
+        for codec, want_type in (("lz4", 2), ("hybrid", 3)):
+            out = self.dir / f"v3_{codec}.nsd"
+            r = run("pack", self.dir / "loose", out, "--codec", codec, "-b", 16, "--min-savings", 5)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(run("verify", out).returncode, 0)
+            self.assertEqual(run("hash", out).stdout, base_hashes)
+            # Confirm NCZBLOCK v3 header and at least one sparse ZERO block (from the 300 KiB zeros in base).
+            saw_zero = False
+            for name, ncd in read_pfs0(out.read_bytes()).items():
+                if not name.endswith(".ncd"):
+                    continue
+                count = struct.unpack_from("<Q", ncd, 0x4008)[0]
+                at = 0x4040 + 64 * count
+                magic, ver, kind, _, exp, blocks, _ = struct.unpack_from("<8sBBBBIQ", ncd, at)
+                self.assertEqual((magic, ver, kind, exp), (b"NCZBLOCK", 3, want_type, 16))
+                sizes = struct.unpack_from(f"<{blocks}I", ncd, at + 24)
+                if any((w >> 30) == 2 and (w & 0x3FFFFFFF) == 0 for w in sizes):
+                    saw_zero = True
+            self.assertTrue(saw_zero, f"{codec} should emit sparse ZERO blocks")
+            # Extract and compare every file byte-for-byte with loose.
+            ext = self.dir / f"ext_{codec}"
+            self.assertEqual(run("extract", out, ext).returncode, 0)
+            a = {p.relative_to(ext): p for p in ext.rglob("*") if p.is_file()}
+            b = {p.relative_to(self.dir / "loose"): p for p in (self.dir / "loose").rglob("*") if p.is_file()}
+            self.assertEqual(set(a), set(b))
+            self.assertTrue(all(filecmp.cmp(a[k], b[k], False) for k in a))
+
+    def test_file_order(self):
+        # Build a valid minimal RomFS with 3 files, then repack with --file-order putting /z_boot.bin first.
+        def build_romfs(files_dict):
+            # Sorted paths -> valid Switch RomFS header + tables
+            names = sorted(files_dict)
+            data = bytearray(0x200)
+            meta = []
+            for nm in names:
+                while len(data) % 16:
+                    data.append(0)
+                off = len(data) - 0x200
+                data += files_dict[nm]
+                meta.append((nm, off, len(files_dict[nm])))
+            while len(data) % 8:
+                data.append(0)
+            dir_hash_off = len(data)
+            dir_hash = struct.pack("<3I", 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF)
+            dir_tbl_off = dir_hash_off + len(dir_hash)
+            # Root dir entry (parent=0, sibling=NONE, child_dir=NONE, child_file=0, hash_sib=NONE, name_len=0)
+            dir_tbl = struct.pack("<6I", 0, 0xFFFFFFFF, 0xFFFFFFFF, 0, 0xFFFFFFFF, 0)
+            file_hash_off = dir_tbl_off + len(dir_tbl)
+            file_hash = struct.pack("<3I", 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF)
+            file_tbl_off = file_hash_off + len(file_hash)
+            file_tbl = bytearray()
+            offs = []
+            for nm, _, _ in meta:
+                offs.append(len(file_tbl))
+                nb = nm.encode()
+                pad = (-len(nb)) % 4
+                file_tbl += bytes(0x20) + nb + bytes(pad)
+            for i, (nm, foff, fsz) in enumerate(meta):
+                sib = offs[i + 1] if i + 1 < len(meta) else 0xFFFFFFFF
+                struct.pack_into("<IIQQII", file_tbl, offs[i], 0, sib, foff, fsz, 0xFFFFFFFF, len(nm))
+            hdr = struct.pack("<10Q", 0x50, dir_hash_off, len(dir_hash), dir_tbl_off, len(dir_tbl),
+                              file_hash_off, len(file_hash), file_tbl_off, len(file_tbl), 0x200)
+            data[:0x50] = hdr
+            return bytes(data) + dir_hash + dir_tbl + file_hash + bytes(file_tbl)
+
+        fmap = {"a_later.bin": b"A" * 4096, "m_mid.bin": b"M" * 4096, "z_boot.bin": b"Z" * 4096}
+        romfs = build_romfs(fmap)
+        folder = self.dir / "order_game"
+        g = Game(folder)
+        g.record(APPLICATION, APP, 0, [(PROGRAM, 0, {0: pfs0({"main": b"code"}), 1: romfs})])
+        order_file = self.dir / "boot.order"
+        order_file.write_text("/z_boot.bin\n/m_mid.bin\n")
+        out = self.dir / "ordered.nsd"
+        r = run("pack", folder, out, "--file-order", order_file, "--store")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(run("verify", out).returncode, 0)
+        ext = self.dir / "ordered_ext"
+        self.assertEqual(run("extract", out, ext).returncode, 0)
+        romfs_out = next(ext.rglob("1.romfs")).read_bytes()
+        # Offset 0x200 must now start with z_boot.bin ('Z'), followed by m_mid.bin ('M'), then a_later.bin ('A')!
+        self.assertEqual(romfs_out[0x200:0x200 + 4096], b"Z" * 4096)
+        self.assertEqual(romfs_out[0x200 + 4096:0x200 + 8192], b"M" * 4096)
+        self.assertEqual(romfs_out[0x200 + 8192:0x200 + 12288], b"A" * 4096)
+
+
 if __name__ == "__main__":
     unittest.main()

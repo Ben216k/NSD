@@ -87,6 +87,69 @@ static int link(Nsd *nsd, char problem[256]) {
 static int inOrder(const void *a, const void *b) { return nsdRecordOrder(a, b); }
 
 static bool isCodeInfo(const char *name) { return strlen(name) == 41 && !strcmp(name + 32, ".codeinfo"); }
+static bool isManifest(const char *name) { return !strcmp(name, NSD_MANIFEST_NAME); }
+
+static bool isChash(const char *name, NsdId *out_id, uint32_t *out_section) {
+    const size_t n = strlen(name);
+    // "<32-hex>_s<0..15>.chash" -> length 41 (1 digit) or 42 (2 digits)
+    if (n < 41 || n > 42 || name[32] != '_' || name[33] != 's' || strcmp(name + n - 6, ".chash"))
+        return false;
+    NsdId tmp;
+    if (!nsdIdParse(name, &tmp)) return false;
+    if (out_id) *out_id = tmp;
+    char *end = NULL;
+    const unsigned long sec = strtoul(name + 34, &end, 10);
+    if (!end || end != name + n - 6 || sec >= NSD_MAX_SECTIONS) return false;
+    if (end - (name + 34) > 1 && name[34] == '0') return false;
+    if (out_section) *out_section = (uint32_t)sec;
+    return true;
+}
+
+static bool isAuxEntry(const char *name) {
+    return isCodeInfo(name) || isManifest(name) || isChash(name, NULL, NULL);
+}
+
+static int readAuxEntries(Nsd *nsd, char problem[256]) {
+    for (uint32_t i = 0; i < nsd->pfs0.count; i++) {
+        const NsdFile *f = &nsd->pfs0.files[i];
+        if (isManifest(f->name)) {
+            if (nsd->has_manifest) return fail(problem, NSD_DAMAGED, "%s is here twice", f->name);
+            uint8_t mh[0x28];
+            if (f->size < sizeof mh || nsdRead(&nsd->source, f->offset, mh, sizeof mh) ||
+                memcmp(mh, NSD_MANIFEST_MAGIC, 8) || get32(mh + 8) != NSD_MANIFEST_VERSION ||
+                get32(mh + 0x24) != 0 || (mh[0x22] | mh[0x23]) != 0)
+                return fail(problem, NSD_DAMAGED, "%s is damaged", f->name);
+            const uint32_t rec_count = get32(mh + 12);
+            if (f->size < sizeof mh + 0x20ULL * rec_count)
+                return fail(problem, NSD_DAMAGED, "%s is truncated", f->name);
+            nsd->has_manifest = true;
+            nsd->manifest_offset = f->offset;
+            nsd->manifest_size = f->size;
+            continue;
+        }
+        NsdId cid;
+        uint32_t sec = 0;
+        if (!isChash(f->name, &cid, &sec)) continue;
+        const NsdEntry *e = nsdFind(nsd, &cid);
+        const NcdSection *found = NULL;
+        for (uint32_t s = 0; e && s < e->ncd.section_count; s++)
+            if (e->ncd.sections[s].index == sec) found = &e->ncd.sections[s];
+        if (!found) return fail(problem, NSD_DAMAGED, "%s doesn't belong to a section here", f->name);
+        uint8_t ch[0x40];
+        if (f->size < sizeof ch || nsdRead(&nsd->source, f->offset, ch, sizeof ch) ||
+            memcmp(ch, NSD_CHASH_MAGIC, 8) || get32(ch + 8) != NSD_CHASH_VERSION ||
+            get32(ch + 12) != sec)
+            return fail(problem, NSD_DAMAGED, "%s is damaged", f->name);
+        const uint32_t chunk_sz = get32(ch + 16), chunks = get32(ch + 20);
+        const uint64_t sec_sz = get64(ch + 24);
+        const uint64_t expected_chunks = sec_sz == 0 ? 0 : (sec_sz - 1) / chunk_sz + 1;
+        if (chunk_sz < 0x4000u || (chunk_sz & (chunk_sz - 1u)) != 0 || chunk_sz > (4u << 20) ||
+            sec_sz != found->image.size || chunks != expected_chunks || f->size != 0x40ULL + 32ULL * chunks)
+            return fail(problem, NSD_DAMAGED, "%s has the wrong size", f->name);
+        nsd->chash_count++;
+    }
+    return NSD_OK;
+}
 
 static int readCodeInfos(Nsd *nsd, char problem[256]) {
     for (uint32_t i = 0; i < nsd->pfs0.count; i++) {
@@ -111,13 +174,13 @@ int nsdOpen(Nsd *nsd, NsdSource source, char problem[256]) {
     int rc = nsdPfs0Open(&source, &nsd->pfs0);
     if (rc) return fail(problem, rc, "the container can't be read: %s", nsdError(rc));
     uint32_t count = 0;
-    for (uint32_t i = 0; i < nsd->pfs0.count; i++) count += !isCodeInfo(nsd->pfs0.files[i].name);
+    for (uint32_t i = 0; i < nsd->pfs0.count; i++) count += !isAuxEntry(nsd->pfs0.files[i].name);
     nsd->entries = calloc((size_t)count + 1, sizeof *nsd->entries);
     nsd->records = calloc((size_t)count + 1, sizeof *nsd->records);
     if (!nsd->entries || !nsd->records) rc = fail(problem, NSD_MEMORY, "out of memory");
     for (uint32_t i = 0, at = 0; !rc && i < nsd->pfs0.count; i++) {
         const NsdFile *f = &nsd->pfs0.files[i];
-        if (isCodeInfo(f->name)) continue;
+        if (isAuxEntry(f->name)) continue;
         NsdEntry *e = &nsd->entries[at++];
         const size_t n = strlen(f->name);
         e->meta = n == 41 && !strcmp(f->name + 32, ".cnmt.ncd");
@@ -171,6 +234,7 @@ int nsdOpen(Nsd *nsd, NsdSource source, char problem[256]) {
     }
     if (!rc) rc = readCodeInfos(nsd, problem);
     if (!rc) rc = link(nsd, problem);
+    if (!rc) rc = readAuxEntries(nsd, problem);
     if (rc) nsdClose(nsd);
     return rc;
 }
