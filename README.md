@@ -37,7 +37,9 @@ It should be relatively quick. Donkey Kong Bananza (9.5 GB) took 3 minutes and M
 
 The number it advertises for potential storage space is usually about double than what it will end up taking. In the special case of Hollow Knight: Silksong, it was 4.23x what was dumped. This is because it can't check delta or compression savings until it starts dumping.
 
-The only real limitation is that it can't dump cartridge Switch 1 updates while the Switch 2 update is installed. Splatoon 3 (digital, Switch 2) also can't dump its base game, because it doesn't exist on the console.
+The only real limitation is that it can't dump cartridge Switch 1 updates while the Switch 2 update is installed. Splatoon 3 (digital, Switch 2) also can't dump its base game, because it doesn't exist on the console. 
+
+Some games may require kaiHEN's LayeredFS to be enabled to be dumped, those games will require extra storage on the SD card while dumping. This is for special games with multiple programs whose updates are inaccessible from their other programs, which nsd-dump needs to partial dump before restarting into other programs in the game to finish the dump process.
 
 **To build:** `make -C dumper` (requires devkitPro, ounce-devkit, and a 32-bit ARM compiler like devkitARM or any `arm-none-eabi-gcc`)
 
