@@ -31,6 +31,30 @@ const char *nsdError(int rc);
 #define NSD_DEFAULT_EXPONENT 18
 #define NSD_DEFAULT_LEVEL 3
 
+// NCZBLOCK versions and block codec types.
+// Version 2 only supports type 1 (zstd). Version 3 is opt-in and supports per-block codec tags
+// in the top 2 bits of each u32 block size entry (bits 31..30 = tag, bits 29..0 = stored size).
+#define NSD_NCZBLOCK_VER_ZSTD    2u
+#define NSD_NCZBLOCK_VER_HYB     3u
+#define NSD_NCZBLOCK_TYPE_ZSTD   1u
+#define NSD_NCZBLOCK_TYPE_LZ4    2u
+#define NSD_NCZBLOCK_TYPE_HYBRID 3u
+
+#define NSD_BLK_TAG_SHIFT        30u
+#define NSD_BLK_SIZE_MASK        0x3FFFFFFFu
+#define NSD_BLK_TAG_ZSTD         0u
+#define NSD_BLK_TAG_LZ4          1u
+#define NSD_BLK_TAG_ZERO         2u
+#define NSD_BLK_TAG_RAW          3u
+
+// Optional fast-scan manifest and chunk-hash sidecar entries in the outer PFS0.
+#define NSD_MANIFEST_NAME        "nsd.manifest"
+#define NSD_MANIFEST_MAGIC       "NSDMAN01"
+#define NSD_MANIFEST_VERSION     1u
+#define NSD_CHASH_MAGIC          "NCZCHASH"
+#define NSD_CHASH_VERSION        1u
+#define NSD_CHASH_DEFAULT_CHUNK  0x100000u /* 1 MiB */
+
 // Bytes that can be read from any offset. read returns 0 if it gave all n bytes.
 typedef struct {
     int (*read)(void *ctx, uint64_t offset, void *out, size_t n);
@@ -143,6 +167,8 @@ typedef struct {
     NsdSink sink;
     int level, threads;
     unsigned exponent;
+    uint8_t codec;         // NSD_NCZBLOCK_TYPE_{ZSTD,LZ4,HYBRID} (default ZSTD)
+    unsigned min_savings;  // 0..99: minimum % size reduction to store compressed (0 = any reduction)
     uint32_t count, done;
     uint64_t names_size, data, at;
     char *names;
@@ -159,9 +185,13 @@ typedef struct {
 
 // names are the entries' names, in the order they will be added.
 int nsdWriterOpen(NsdWriter *w, NsdSink sink, const char *const *names, uint32_t count, unsigned exponent, int level, int threads);
+// Configures optional block codec (NSD_NCZBLOCK_TYPE_*) and minimum savings threshold (0..99%).
+int nsdWriterSetOptions(NsdWriter *w, uint8_t codec, unsigned min_savings);
 int nsdWriterAdd(NsdWriter *w, const NcdInput *input);
 // The same for an entry whose name ends with .codeinfo. Those come after all contents.
 int nsdWriterAddCodeInfo(NsdWriter *w, const uint8_t info[NSD_CODE_INFO_SIZE]);
+// Writes an optional raw metadata entry (nsd.manifest or <cid>_s<idx>.chash).
+int nsdWriterAddRawEntry(NsdWriter *w, const void *data, size_t size);
 // Adds an entry of another NSD as it is.
 int nsdWriterCopy(NsdWriter *w, const NsdSource *entry);
 // Writes the container's header, so the file isn't an NSD until this succeeds.
@@ -189,6 +219,7 @@ struct Ncd {
     uint64_t raw_size, body_size;
     uint8_t prefix_sha256[32];
     unsigned exponent;
+    uint8_t block_version, block_type;
     uint32_t block_count, section_count;
     NcdSection sections[NSD_MAX_SECTIONS];
     struct NcdState *state;
@@ -267,6 +298,10 @@ typedef struct {
     bool folder;
 } NsdTreeEntry;
 int nsdRomFsBuild(NsdTreeEntry *entries, uint32_t count, uint8_t **image, uint64_t *size);
+// Like nsdRomFsBuild, but places file data for paths listed in `order_paths` first at 0x200
+// in the given order (remaining files follow in canonical path order).
+int nsdRomFsBuildOrdered(NsdTreeEntry *entries, uint32_t count, const char *const *order_paths,
+                         size_t order_count, uint8_t **image, uint64_t *size);
 
 // Whole files --------------------------------------------------------------------------------------------------------
 
@@ -287,6 +322,9 @@ typedef struct {
     uint32_t count;
     NsdRecord *records;  // one for each Meta content, in nsdRecordOrder's order
     uint32_t record_count;
+    bool has_manifest;
+    uint64_t manifest_offset, manifest_size;
+    uint32_t chash_count;
 } Nsd;
 
 // Opens every entry, gives each patch its base, and checks that the file is complete. If it isn't, problem says why.

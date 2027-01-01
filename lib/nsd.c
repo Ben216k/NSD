@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "internal.h"
+#include "lz4.h"
 
 #include <pthread.h>
 #include <stdio.h>
@@ -136,6 +137,8 @@ int nsdWriterOpen(NsdWriter *w, NsdSink sink, const char *const *names, uint32_t
     w->level = level;
     w->threads = threads < 1 ? 1 : threads > 64 ? 64 : threads;
     w->exponent = exponent;
+    w->codec = NSD_NCZBLOCK_TYPE_ZSTD;
+    w->min_savings = 0;
     w->count = count;
     uint64_t strings = 0;
     for (uint32_t i = 0; i < count; i++) strings += strlen(names[i]) + 1;
@@ -180,6 +183,16 @@ void nsdWriterFree(NsdWriter *w) {
     memset(w, 0, sizeof *w);
 }
 
+int nsdWriterSetOptions(NsdWriter *w, uint8_t codec, unsigned min_savings) {
+    if (!w || w->done != 0) return NSD_INPUT;
+    if (codec != NSD_NCZBLOCK_TYPE_ZSTD && codec != NSD_NCZBLOCK_TYPE_LZ4 && codec != NSD_NCZBLOCK_TYPE_HYBRID)
+        return NSD_INPUT;
+    if (min_savings > 99u) return NSD_INPUT;
+    w->codec = codec;
+    w->min_savings = min_savings;
+    return NSD_OK;
+}
+
 int nsdWriterAddCodeInfo(NsdWriter *w, const uint8_t info[NSD_CODE_INFO_SIZE]) {
     if (w->done == w->count || !strstr(w->names + w->name_offsets[w->done], ".codeinfo")) return NSD_INPUT;
     const int rc = put(w, w->data + w->at, info, NSD_CODE_INFO_SIZE);
@@ -187,6 +200,16 @@ int nsdWriterAddCodeInfo(NsdWriter *w, const uint8_t info[NSD_CODE_INFO_SIZE]) {
     w->offsets[w->done] = w->at;
     w->sizes[w->done++] = NSD_CODE_INFO_SIZE;
     w->at += NSD_CODE_INFO_SIZE;
+    return NSD_OK;
+}
+
+int nsdWriterAddRawEntry(NsdWriter *w, const void *data, size_t size) {
+    if (!w || w->done == w->count || !data || !size) return NSD_INPUT;
+    const int rc = put(w, w->data + w->at, data, size);
+    if (rc) return rc;
+    w->offsets[w->done] = w->at;
+    w->sizes[w->done++] = size;
+    w->at += size;
     return NSD_OK;
 }
 
@@ -312,27 +335,98 @@ typedef struct {
     ZSTD_CCtx *zstd;
     const uint8_t *in;
     uint8_t *out;
+    uint8_t *tmp;
     size_t in_size, block, room;
     uint32_t *sizes;
     uint32_t first, step, count;
     int level, rc;
+    uint8_t codec;
+    unsigned min_savings;
 } Job;
+
+static bool isAllZero(const uint8_t *p, size_t n) {
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t v;
+        memcpy(&v, p + i, 8);
+        if (v) return false;
+    }
+    for (; i < n; i++)
+        if (p[i]) return false;
+    return true;
+}
+
+static bool meetsSavings(size_t comp, size_t raw, unsigned min_savings) {
+    if (comp == 0 || comp >= raw) return false;
+    if (min_savings == 0) return true;
+    return (uint64_t)comp * 100ULL <= (uint64_t)raw * (uint64_t)(100u - min_savings);
+}
 
 static void *compressBlocks(void *arg) {
     Job *j = arg;
     for (uint32_t i = j->first; i < j->count; i += j->step) {
         const size_t at = i * j->block, n = j->in_size - at < j->block ? j->in_size - at : j->block;
+        const uint8_t *src = j->in + at;
         uint8_t *out = j->out + i * j->room;
-        const size_t size = ZSTD_compressCCtx(j->zstd, out, j->room, j->in + at, n, j->level);
-        if (ZSTD_isError(size)) {
+
+        if (j->codec == NSD_NCZBLOCK_TYPE_ZSTD) {
+            if (j->level == 0) {
+                memcpy(out, src, n);
+                j->sizes[i] = (uint32_t)n;
+                continue;
+            }
+            const size_t size = ZSTD_compressCCtx(j->zstd, out, j->room, src, n, j->level);
+            if (ZSTD_isError(size)) {
+                j->rc = NSD_ZSTD;
+                return NULL;
+            }
+            if (meetsSavings(size, n, j->min_savings)) {
+                j->sizes[i] = (uint32_t)size;
+            } else {
+                memcpy(out, src, n);
+                j->sizes[i] = (uint32_t)n;
+            }
+            continue;
+        }
+
+        // NCZBLOCK v3: top 2 bits encode per-block codec (ZSTD / LZ4 / ZERO / RAW).
+        if (isAllZero(src, n)) {
+            j->sizes[i] = (uint32_t)(NSD_BLK_TAG_ZERO << NSD_BLK_TAG_SHIFT);
+            continue;
+        }
+        if (j->level == 0) {
+            memcpy(out, src, n);
+            j->sizes[i] = (uint32_t)(NSD_BLK_TAG_RAW << NSD_BLK_TAG_SHIFT) | (uint32_t)n;
+            continue;
+        }
+        if (j->codec == NSD_NCZBLOCK_TYPE_LZ4) {
+            const size_t lz = nsdLz4Compress(src, n, out, j->room);
+            if (meetsSavings(lz, n, j->min_savings)) {
+                j->sizes[i] = (uint32_t)(NSD_BLK_TAG_LZ4 << NSD_BLK_TAG_SHIFT) | (uint32_t)lz;
+            } else {
+                memcpy(out, src, n);
+                j->sizes[i] = (uint32_t)(NSD_BLK_TAG_RAW << NSD_BLK_TAG_SHIFT) | (uint32_t)n;
+            }
+            continue;
+        }
+
+        // Hybrid: try LZ4 first (fast decode), prefer Zstd only when it beats LZ4 by >= 10%.
+        const size_t lz = j->tmp ? nsdLz4Compress(src, n, j->tmp, j->room) : 0;
+        const bool lz_ok = meetsSavings(lz, n, j->min_savings);
+        const size_t zsz = ZSTD_compressCCtx(j->zstd, out, j->room, src, n, j->level);
+        if (ZSTD_isError(zsz)) {
             j->rc = NSD_ZSTD;
             return NULL;
         }
-        if (size < n) {
-            j->sizes[i] = (uint32_t)size;
+        const bool z_ok = meetsSavings(zsz, n, j->min_savings);
+        if (z_ok && (!lz_ok || (uint64_t)zsz * 100ULL <= (uint64_t)lz * 90ULL)) {
+            j->sizes[i] = (uint32_t)(NSD_BLK_TAG_ZSTD << NSD_BLK_TAG_SHIFT) | (uint32_t)zsz;
+        } else if (lz_ok) {
+            memcpy(out, j->tmp, lz);
+            j->sizes[i] = (uint32_t)(NSD_BLK_TAG_LZ4 << NSD_BLK_TAG_SHIFT) | (uint32_t)lz;
         } else {
-            memcpy(out, j->in + at, n);
-            j->sizes[i] = (uint32_t)n;
+            memcpy(out, src, n);
+            j->sizes[i] = (uint32_t)(NSD_BLK_TAG_RAW << NSD_BLK_TAG_SHIFT) | (uint32_t)n;
         }
     }
     return NULL;
@@ -362,14 +456,18 @@ static int flushWait(Flush *f) {
 }
 
 static int writeBody(NsdWriter *w, Stored *stored, uint32_t count, uint64_t body, uint64_t at, uint32_t *sizes, uint64_t *end) {
-    const size_t block = (size_t)1 << w->exponent, room = ZSTD_compressBound(block);
+    const size_t block = (size_t)1 << w->exponent;
+    const size_t zroom = ZSTD_compressBound(block), lroom = nsdLz4CompressBound(block);
+    const size_t room = zroom > lroom ? zroom : lroom;
     const uint32_t batch = (uint32_t)w->threads * (block < 1u << 18 ? 32 : 8);
     uint8_t *in = malloc(batch * block), *buffers = malloc(2 * (batch * room)), *out = buffers;
     Flush flush = {.w = w};
     Job *jobs = calloc((size_t)w->threads, sizeof *jobs);
     int rc = in && buffers && jobs ? NSD_OK : NSD_MEMORY;
-    for (int t = 0; !rc && t < w->threads; t++)
+    for (int t = 0; !rc && t < w->threads; t++) {
         if (!(jobs[t].zstd = ZSTD_createCCtx())) rc = NSD_MEMORY;
+        if (!rc && w->codec == NSD_NCZBLOCK_TYPE_HYBRID && !(jobs[t].tmp = malloc(room))) rc = NSD_MEMORY;
+    }
 
     uint32_t section = 0;
     for (uint64_t done = 0; !rc && done < body;) {
@@ -395,8 +493,9 @@ static int writeBody(NsdWriter *w, Stored *stored, uint32_t count, uint64_t body
         const uint32_t blocks = (uint32_t)((n + block - 1) / block);
         for (int t = 0; t < w->threads; t++) {
             Job *j = &jobs[t];
-            *j = (Job){.zstd = j->zstd, .in = in, .out = out, .in_size = n, .block = block, .room = room, .sizes = sizes,
-                       .first = (uint32_t)t, .step = (uint32_t)w->threads, .count = blocks, .level = w->level};
+            *j = (Job){.zstd = j->zstd, .in = in, .out = out, .tmp = j->tmp, .in_size = n, .block = block, .room = room, .sizes = sizes,
+                       .first = (uint32_t)t, .step = (uint32_t)w->threads, .count = blocks, .level = w->level,
+                       .codec = w->codec, .min_savings = w->min_savings};
         }
         int started = 1;  // this thread does the first job, and any that couldn't be given a thread
         for (; started < w->threads; started++)
@@ -409,23 +508,29 @@ static int writeBody(NsdWriter *w, Stored *stored, uint32_t count, uint64_t body
         // The blocks are moved together so that each batch is one write.
         size_t packed = 0;
         for (uint32_t i = 0; !rc && i < blocks; i++) {
-            memmove(out + packed, out + i * room, sizes[i]);
-            packed += sizes[i];
+            const size_t stored_sz = (size_t)(sizes[i] & NSD_BLK_SIZE_MASK);
+            if (stored_sz) memmove(out + packed, out + i * room, stored_sz);
+            packed += stored_sz;
         }
         const int flushed = flushWait(&flush);
         if (!rc) rc = flushed;
         if (rc) break;
-        flush = (Flush){.w = w, .data = out, .at = at, .size = packed};
-        flush.running = !pthread_create(&flush.thread, NULL, flushBatch, &flush);
-        if (!flush.running) flushBatch(&flush);
-        out = out == buffers ? buffers + batch * room : buffers;
+        if (packed) {
+            flush = (Flush){.w = w, .data = out, .at = at, .size = packed};
+            flush.running = !pthread_create(&flush.thread, NULL, flushBatch, &flush);
+            if (!flush.running) flushBatch(&flush);
+            out = out == buffers ? buffers + batch * room : buffers;
+        }
         at += packed;
         sizes += blocks;
         done += n;
     }
     const int flushed = flushWait(&flush);
     if (!rc) rc = flushed;
-    for (int t = 0; jobs && t < w->threads; t++) ZSTD_freeCCtx(jobs[t].zstd);
+    for (int t = 0; jobs && t < w->threads; t++) {
+        ZSTD_freeCCtx(jobs[t].zstd);
+        free(jobs[t].tmp);
+    }
     free(jobs);
     free(in);
     free(buffers);
@@ -504,8 +609,8 @@ int nsdWriterAdd(NsdWriter *w, const NcdInput *input) {
         }
         uint8_t *b = t + table;
         memcpy(b, "NCZBLOCK", 8);
-        b[8] = 2;
-        b[9] = 1;
+        b[8] = (uint8_t)(w->codec == NSD_NCZBLOCK_TYPE_ZSTD ? NSD_NCZBLOCK_VER_ZSTD : NSD_NCZBLOCK_VER_HYB);
+        b[9] = w->codec;
         b[11] = (uint8_t)w->exponent;
         put32(b + 12, (uint32_t)blocks);
         put64(b + 16, body);
@@ -549,8 +654,10 @@ struct SectionState {
 struct NcdState {
     NsdSource source;
     unsigned exponent;
+    uint8_t block_version, block_type;
     uint64_t body;
     uint64_t *blocks;  // where each block starts in the entry, and where the last one ends
+    uint8_t *tags;     // per-block codec tag for NCZBLOCK v3 (NULL for v2)
     uint8_t *packed, *cache;
     unsigned slots;  // how many blocks the cache holds
     uint32_t cached[CACHED];
@@ -573,8 +680,18 @@ static const uint8_t *readBlock(struct NcdState *s, uint32_t block) {
     const uint64_t start = (uint64_t)block << s->exponent, size = (uint64_t)1 << s->exponent;
     const size_t n = s->body - start < size ? (size_t)(s->body - start) : (size_t)size;
     const size_t stored = (size_t)(s->blocks[block + 1] - s->blocks[block]);
-    if (nsdRead(&s->source, s->blocks[block], stored == n ? out : s->packed, stored)) return NULL;
-    if (stored != n && ZSTD_decompressDCtx(s->zstd, out, n, s->packed, stored) != n) return NULL;
+    const uint8_t tag = s->tags ? s->tags[block] : (stored == n ? NSD_BLK_TAG_RAW : NSD_BLK_TAG_ZSTD);
+    if (tag == NSD_BLK_TAG_ZERO) {
+        memset(out, 0, n);
+    } else if (tag == NSD_BLK_TAG_RAW) {
+        if (stored != n || nsdRead(&s->source, s->blocks[block], out, stored)) return NULL;
+    } else if (tag == NSD_BLK_TAG_LZ4) {
+        if (nsdRead(&s->source, s->blocks[block], s->packed, stored)) return NULL;
+        if (nsdLz4DecompressSafe(s->packed, stored, out, n) != (int64_t)n) return NULL;
+    } else {
+        if (nsdRead(&s->source, s->blocks[block], s->packed, stored)) return NULL;
+        if (ZSTD_decompressDCtx(s->zstd, out, n, s->packed, stored) != n) return NULL;
+    }
     s->cached[slot] = block;
     s->used[slot] = ++s->clock;
     return out;
@@ -697,9 +814,14 @@ int ncdOpen(Ncd *ncd, NsdSource source) {
     if (!rc) memcpy(ncd->prefix_sha256, h + 0x20, 32);
     const uint64_t block = NSD_PREFIX_SIZE + TABLE_HEADER + 0x40 * count;
     if (!rc) rc = nsdRead(&source, block, h, 0x18);
-    if (!rc && (memcmp(h, "NCZBLOCK", 8) || h[8] != 2 || h[9] != 1 || h[11] < NSD_MIN_EXPONENT || h[11] > NSD_MAX_EXPONENT))
+    const bool ok_v2 = h[8] == NSD_NCZBLOCK_VER_ZSTD && h[9] == NSD_NCZBLOCK_TYPE_ZSTD;
+    const bool ok_v3 = h[8] == NSD_NCZBLOCK_VER_HYB &&
+                       (h[9] == NSD_NCZBLOCK_TYPE_ZSTD || h[9] == NSD_NCZBLOCK_TYPE_LZ4 || h[9] == NSD_NCZBLOCK_TYPE_HYBRID);
+    if (!rc && (memcmp(h, "NCZBLOCK", 8) || (!ok_v2 && !ok_v3) || h[11] < NSD_MIN_EXPONENT || h[11] > NSD_MAX_EXPONENT))
         rc = NSD_DAMAGED;
     if (rc) goto fail;
+    s->block_version = ncd->block_version = h[8];
+    s->block_type = ncd->block_type = h[9];
     s->exponent = ncd->exponent = h[11];
     s->body = ncd->body_size = get64(h + 16);
     const uint32_t blocks = ncd->block_count = get32(h + 12);
@@ -709,26 +831,41 @@ int ncdOpen(Ncd *ncd, NsdSource source) {
 
     rc = NSD_MEMORY;
     s->blocks = malloc(((size_t)blocks + 1) * sizeof *s->blocks);
+    if (s->block_version == NSD_NCZBLOCK_VER_HYB) s->tags = malloc(blocks);
     const uint64_t largest = blocks > 1 ? size : s->body;
     s->slots = blocks < CACHED ? blocks : CACHED;
     s->packed = malloc(largest);
     s->cache = malloc(largest * s->slots);
     s->zstd = ZSTD_createDCtx();
-    if (!s->blocks || !s->packed || !s->cache || !s->zstd) goto fail;
+    if (!s->blocks || (s->block_version == NSD_NCZBLOCK_VER_HYB && !s->tags) || !s->packed || !s->cache || !s->zstd) goto fail;
     // The sizes are read into the end of the list and turned into offsets from its start.
     uint32_t *sizes = (uint32_t *)(s->blocks + blocks + 1) - blocks;
     if ((rc = nsdRead(&source, block + 0x18, sizes, 4ULL * blocks))) goto fail;
     uint64_t at = block + 0x18 + 4ULL * blocks;
     for (uint32_t i = 0; i < blocks; i++) {
-        uint32_t stored;
-        memcpy(&stored, sizes + i, 4);
+        uint32_t raw_word;
+        memcpy(&raw_word, sizes + i, 4);
         const uint64_t n = i + 1 < blocks ? size : s->body - ((uint64_t)i << s->exponent);
         s->blocks[i] = at;
-        if (!stored || stored > n) {
-            rc = NSD_DAMAGED;
-            goto fail;
+        if (s->block_version == NSD_NCZBLOCK_VER_ZSTD) {
+            if (!raw_word || raw_word > n) {
+                rc = NSD_DAMAGED;
+                goto fail;
+            }
+            at += raw_word;
+        } else {
+            const uint8_t tag = (uint8_t)(raw_word >> NSD_BLK_TAG_SHIFT);
+            const uint32_t stored = raw_word & NSD_BLK_SIZE_MASK;
+            s->tags[i] = tag;
+            if (tag == NSD_BLK_TAG_ZERO) {
+                if (stored != 0) { rc = NSD_DAMAGED; goto fail; }
+            } else if (tag == NSD_BLK_TAG_RAW) {
+                if (stored != n) { rc = NSD_DAMAGED; goto fail; }
+            } else {
+                if (!stored || stored > n) { rc = NSD_DAMAGED; goto fail; }
+            }
+            at += stored;
         }
-        at += stored;
     }
     s->blocks[blocks] = at;
     rc = NSD_DAMAGED;
@@ -834,6 +971,7 @@ void ncdClose(Ncd *ncd) {
         for (unsigned i = 0; i < NSD_MAX_SECTIONS; i++)
             if (s->sections[i].ranges) free(s->sections[i].ranges - 1);
         free(s->blocks);
+        free(s->tags);
         free(s->packed);
         free(s->cache);
         ZSTD_freeDCtx(s->zstd);

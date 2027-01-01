@@ -183,7 +183,8 @@ static void finish(uint8_t *table, uint8_t *hashes, uint32_t bucketCount, const 
     put32(bucket, n->at);
 }
 
-int nsdRomFsBuild(NsdTreeEntry *entries, uint32_t count, uint8_t **image, uint64_t *size) {
+int nsdRomFsBuildOrdered(NsdTreeEntry *entries, uint32_t count, const char *const *order_paths,
+                         size_t order_count, uint8_t **image, uint64_t *size) {
     *image = NULL;
     qsort(entries, count, sizeof *entries, byPath);
     Node *dirs = calloc((size_t)count + 1, sizeof *dirs), *files = calloc((size_t)count + 1, sizeof *files);
@@ -202,12 +203,39 @@ int nsdRomFsBuild(NsdTreeEntry *entries, uint32_t count, uint8_t **image, uint64
             dirs[dirCount++] = (Node){.entry = e, .at = (uint32_t)dirSize};
             dirSize += 0x18 + name;
         } else {
-            data = roundUp(data, 0x10);
-            files[fileCount++] = (Node){.entry = e, .at = (uint32_t)fileSize, .data = data - 0x200};
+            files[fileCount++] = (Node){.entry = e, .at = (uint32_t)fileSize, .data = 0};
             fileSize += 0x20 + name;
-            data += e->size;
         }
         if (dirSize > MAX_TABLE || fileSize > MAX_TABLE) rc = NSD_INPUT;
+    }
+    // Lay out file data offsets: ordered paths first (in caller order), then all remaining files.
+    if (!rc && fileCount) {
+        bool *placed = order_paths && order_count ? calloc(fileCount, sizeof *placed) : NULL;
+        if (order_paths && order_count && !placed) rc = NSD_MEMORY;
+        if (!rc && placed) {
+            for (size_t o = 0; o < order_count; o++) {
+                const char *want = order_paths[o];
+                if (!want || !want[0]) continue;
+                for (uint32_t i = 0; i < fileCount; i++) {
+                    if (placed[i]) continue;
+                    const char *p = files[i].entry->path;
+                    if (!strcmp(p, want) || (want[0] != '/' && !strcmp(p + 1, want))) {
+                        data = roundUp(data, 0x10);
+                        files[i].data = data - 0x200;
+                        data += files[i].entry->size;
+                        placed[i] = true;
+                        break;
+                    }
+                }
+            }
+        }
+        for (uint32_t i = 0; !rc && i < fileCount; i++) {
+            if (placed && placed[i]) continue;
+            data = roundUp(data, 0x10);
+            files[i].data = data - 0x200;
+            data += files[i].entry->size;
+        }
+        free(placed);
     }
     const uint32_t dirBuckets = buckets(dirCount), fileBuckets = buckets(fileCount);
     const uint64_t dirHash = roundUp(data, 8), dirAt = dirHash + 4ULL * dirBuckets;
@@ -255,4 +283,8 @@ int nsdRomFsBuild(NsdTreeEntry *entries, uint32_t count, uint8_t **image, uint64
     if (rc) free(b);
     else *image = b;
     return rc;
+}
+
+int nsdRomFsBuild(NsdTreeEntry *entries, uint32_t count, uint8_t **image, uint64_t *size) {
+    return nsdRomFsBuildOrdered(entries, count, NULL, 0, image, size);
 }
