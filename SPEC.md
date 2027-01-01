@@ -300,7 +300,8 @@ The RomFS image as the console gives it, byte for byte, without the NCA's hash l
 
 Some manuals can only be read as files. Their image is then built from them:
 
-- The header is 0x50 bytes, and file data starts at 0x200. Entries are in byte order of their full paths. The root is the first folder.
+- The header is 0x50 bytes, and file data starts at 0x200. Entries are in byte order of their full paths, and a folder's path counts with a
+  slash at its end: `es-419` comes before `es`. The root is the first folder.
 - Each file's data starts at a multiple of 0x10.
 - The folder hash table, folder table, file hash table and file table follow, from the next multiple of 8.
 - A hash table for fewer than 3 entries has 3 buckets. For fewer than 19, it has one for each entry, and one more if that is even. For

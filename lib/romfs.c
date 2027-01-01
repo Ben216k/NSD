@@ -125,7 +125,19 @@ typedef struct {
     uint64_t data;
 } Node;
 
-static int byPath(const void *a, const void *b) { return strcmp(((const NsdTreeEntry *)a)->path, ((const NsdTreeEntry *)b)->path); }
+// Compares paths of these lengths. A folder's counts as if it ended in a slash, which puts "es-419" before "es".
+static int comparePaths(const char *a, size_t an, bool aFolder, const char *b, size_t bn, bool bFolder) {
+    const size_t both = an < bn ? an : bn;
+    const int order = memcmp(a, b, both);
+    if (order) return order;
+    const int nextA = an > both ? (uint8_t)a[both] : aFolder ? '/' : 0, nextB = bn > both ? (uint8_t)b[both] : bFolder ? '/' : 0;
+    return nextA != nextB ? nextA - nextB : (an > bn) - (an < bn);
+}
+
+static int byPath(const void *a, const void *b) {
+    const NsdTreeEntry *x = a, *y = b;
+    return comparePaths(x->path, strlen(x->path), x->folder, y->path, strlen(y->path), y->folder);
+}
 
 static uint32_t buckets(uint32_t count) {
     if (count < 3) return 3;
@@ -140,21 +152,23 @@ static uint32_t nameHash(uint32_t parent, const char *name, size_t n) {
     return h;
 }
 
-// The folder that holds a path, or NULL if it has no entry.
-static const Node *parentOf(const Node *dirs, uint32_t count, const char *path) {
-    const size_t n = (size_t)(strrchr(path, '/') - path);
+// The folder whose path is the first n characters of path, or NULL.
+static const Node *findFolder(const Node *dirs, uint32_t count, const char *path, size_t n) {
     if (!n) return &dirs[0];
     uint32_t low = 1, high = count;
     while (low < high) {
         const uint32_t mid = low + (high - low) / 2;
         const char *p = dirs[mid].entry->path;
-        int order = strncmp(path, p, n);
-        if (!order) order = p[n] ? -1 : 0;
+        const int order = comparePaths(path, n, true, p, strlen(p), true);
         if (!order) return &dirs[mid];
         if (order < 0) high = mid;
         else low = mid + 1;
     }
     return NULL;
+}
+
+static const Node *parentOf(const Node *dirs, uint32_t count, const char *path) {
+    return findFolder(dirs, count, path, (size_t)(strrchr(path, '/') - path));
 }
 
 // Links an entry into its hash bucket, and writes its name.
@@ -220,8 +234,9 @@ int nsdRomFsBuild(NsdTreeEntry *entries, uint32_t count, uint8_t **image, uint64
         put32(b + dirAt + p->at + 8, dirs[i].at);
     }
     for (uint32_t i = fileCount; !rc && i--;) {
-        const Node *p = parentOf(dirs, dirCount, files[i].entry->path);
-        if (!p) {
+        const char *path = files[i].entry->path;
+        const Node *p = parentOf(dirs, dirCount, path);
+        if (!p || findFolder(dirs, dirCount, path, strlen(path))) {
             rc = NSD_INPUT;
             break;
         }
