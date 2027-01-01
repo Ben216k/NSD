@@ -455,10 +455,27 @@ static int flushWait(Flush *f) {
     return f->rc;
 }
 
+// What a batch adds to the hashes of its sections. It is hashed while the batch is compressed, as neither changes it.
+typedef struct {
+    struct {
+        Sha *sha;
+        const uint8_t *data;
+        size_t size;
+    } parts[NSD_MAX_SECTIONS];
+    uint32_t count;
+} Hash;
+
+static void *hashBatch(void *arg) {
+    const Hash *h = arg;
+    for (uint32_t i = 0; i < h->count; i++) shaUpdate(h->parts[i].sha, h->parts[i].data, h->parts[i].size);
+    return NULL;
+}
+
 static int writeBody(NsdWriter *w, Stored *stored, uint32_t count, uint64_t body, uint64_t at, uint32_t *sizes, uint64_t *end) {
     const size_t block = (size_t)1 << w->exponent;
     const size_t zroom = ZSTD_compressBound(block), lroom = nsdLz4CompressBound(block);
-    const size_t room = zroom > lroom ? zroom : lroom;
+    // Blocks that are only stored need no extra room, and then they are already together.
+    const size_t room = w->level == 0 ? block : zroom > lroom ? zroom : lroom;
     const uint32_t batch = (uint32_t)w->threads * (block < 1u << 18 ? 32 : 8);
     uint8_t *in = malloc(batch * block), *buffers = malloc(2 * (batch * room)), *out = buffers;
     Flush flush = {.w = w};
@@ -476,20 +493,30 @@ static int writeBody(NsdWriter *w, Stored *stored, uint32_t count, uint64_t body
             rc = NSD_CANCELLED;
             break;
         }
-        memset(in, 0, n);  // for the gaps between sections
+        Hash hash = {0};
+        uint64_t filled = done;  // the gaps between sections are zero
         for (uint64_t have = done; !rc && have < done + n && section < count;) {
             Stored *s = &stored[section];
             if (have < s->offset) have = s->offset;
             if (have >= done + n) break;
+            memset(in + (filled - done), 0, (size_t)(have - filled));
             const uint64_t inside = have - s->offset;
             const size_t part = s->size - inside < done + n - have ? (size_t)(s->size - inside) : (size_t)(done + n - have);
             rc = storedRead(s, inside, in + (have - done), part);
-            if (!rc && !s->head) shaUpdate(&s->sha, in + (have - done), part);
+            if (!s->head) {
+                hash.parts[hash.count].sha = &s->sha;
+                hash.parts[hash.count].data = in + (have - done);
+                hash.parts[hash.count++].size = part;
+            }
             if (!rc && s->index) rc = nsdIndexFeed(s->index, in + (have - done), part);
-            have += part;
+            filled = have += part;
             if (inside + part == s->size) section++;
         }
         if (rc) break;
+        memset(in + (filled - done), 0, (size_t)(done + n - filled));
+        pthread_t hasher;
+        const bool hashing = w->threads > 1 && hash.count && !pthread_create(&hasher, NULL, hashBatch, &hash);
+        if (!hashing) hashBatch(&hash);
         const uint32_t blocks = (uint32_t)((n + block - 1) / block);
         for (int t = 0; t < w->threads; t++) {
             Job *j = &jobs[t];
@@ -503,13 +530,14 @@ static int writeBody(NsdWriter *w, Stored *stored, uint32_t count, uint64_t body
         compressBlocks(&jobs[0]);
         for (int t = started; t < w->threads; t++) compressBlocks(&jobs[t]);
         for (int t = 1; t < started; t++) pthread_join(jobs[t].thread, NULL);
+        if (hashing) pthread_join(hasher, NULL);
         for (int t = 0; t < w->threads; t++)
             if (jobs[t].rc) rc = jobs[t].rc;
         // The blocks are moved together so that each batch is one write.
         size_t packed = 0;
         for (uint32_t i = 0; !rc && i < blocks; i++) {
             const size_t stored_sz = (size_t)(sizes[i] & NSD_BLK_SIZE_MASK);
-            if (stored_sz) memmove(out + packed, out + i * room, stored_sz);
+            if (stored_sz && packed != i * room) memmove(out + packed, out + i * room, stored_sz);
             packed += stored_sz;
         }
         const int flushed = flushWait(&flush);
