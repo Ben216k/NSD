@@ -150,6 +150,9 @@ something that isn't there. A dumper still writes everything the console has.
 A patch section is optional. An update can hold its whole RomFS image instead, and then it doesn't need its base. The base of a patch
 can be any content in the file, not only one of the record it updates.
 
+Converting NUPs or old raw dumps to NSD is intentionally unsupported. Those dumps are guaranteed to be incomplete, and an NSD made from one
+is considered a disgrace to the format.
+
 ### Bases with holes
 
 Some installed bases are missing the data their update replaces. A downloaded Splatoon 3 is one: its image has the full size, but its
