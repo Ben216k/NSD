@@ -4,6 +4,7 @@
 #include "copied.h"
 #include "dump.h"
 #include "restart.h"
+#include "server_write.h"
 #include "stage.h"
 #include "usb_drive.h"
 #include "usb_service.h"
@@ -13,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <switch/applets/swkbd.h>
 
 #define GROW (1ull << 30)
 
@@ -73,10 +75,12 @@ static u64 waitFor(u64 buttons) {
 
 typedef struct {
     bool usb;
+    bool server;
     Stage stage;
     FsFileSystem *fs;
     FsFile file;
     char partial[FS_MAX_PATH], path[FS_MAX_PATH];
+    char server_url[256];
     u64 room, end;  // the size it has on the card, and where the data ends
     u64 ticks;
     Result rc;
@@ -97,7 +101,9 @@ static Result outRoom(Out *o, u64 size) {
 static bool outPiece(void *ctx, uint64_t offset, const void *data, size_t n) {
     Out *o = ctx;
     Result rc;
-    if (o->usb) {
+    if (o->server) {
+        rc = serverWrite(offset, data, n) ? 0 : MAKERESULT(Module_Libnx, LibnxError_IoError);
+    } else if (o->usb) {
         rc = driveWrite(offset, data, n) ? 0 : MAKERESULT(Module_Libnx, LibnxError_IoError);
     } else {
         rc = outRoom(o, offset + n);
@@ -126,9 +132,16 @@ static int outRead(void *ctx, uint64_t offset, void *out, size_t n) {
     return R_FAILED(fsFileRead(&o->file, offset, out, n, FsReadOption_None, &got)) || got != n;
 }
 
-static Result outOpen(Out *o, const char *name, u64 most, bool usb) {
+static Result outOpen(Out *o, const char *name, u64 most, bool usb, const char *server_url) {
     if (!stageOpen(&o->stage, outPiece, o)) return MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
     o->usb = usb;
+    o->server = server_url && strlen(server_url) > 0;
+    if (o->server) {
+        snprintf(o->server_url, sizeof o->server_url, "%s", server_url);
+        if (!serverOpen(o->server_url, name)) return MAKERESULT(Module_Libnx, LibnxError_IoError);
+        snprintf(o->path, sizeof o->path, "%s on server", name);
+        return 0;
+    }
     if (usb) {
         snprintf(o->path, sizeof o->path, "nsd-dump/%s on the USB drive", name);
         return driveCreate(name, most) ? 0 : MAKERESULT(Module_Libnx, LibnxError_IoError);
@@ -161,6 +174,11 @@ static u64 cardSpace(void) {
 static Result outClose(Out *o, bool keep) {
     Result rc = 0;
     stageClose(&o->stage);
+    if (o->server) {
+        if (keep && !serverFinish(o->end)) rc = MAKERESULT(Module_Libnx, LibnxError_IoError);
+        serverClose();
+        return rc;
+    }
     if (o->usb) {
         if (keep && !driveFinish(o->end)) rc = MAKERESULT(Module_Libnx, LibnxError_IoError);
         driveClose();
@@ -305,7 +323,51 @@ static void logHashes(const Nsd *nsd) {
     }
 }
 
-static bool dump(const char *name, u64 most, bool usb) {
+static void getServerUrl(char *buf, size_t size) {
+    buf[0] = '\0';
+    
+    show("\nEnter server URL (e.g. 192.168.0.12:8080): ");
+    consoleUpdate(NULL);
+
+    SwkbdConfig config;
+    if (R_FAILED(swkbdCreate(&config, 0))) {
+        return;
+    }
+
+    swkbdConfigMakePresetDefault(&config);
+    swkbdConfigSetInitialCursorPos(&config, 1);
+    swkbdConfigSetReturnButtonFlag(&config, 1);
+    swkbdConfigSetBlurBackground(&config, 1);
+    swkbdConfigSetGuideText(&config, "192.168.0.12:8080");
+
+    Result rc = swkbdShow(&config, buf, size);
+    swkbdClose(&config);
+
+    if (R_FAILED(rc)) {
+        buf[0] = '\0';
+    } else {
+        say("Server URL: %s\n", buf);
+    }
+}
+
+static bool initServer(const char *url) {
+    if (!url || url[0] == '\0') {
+        say("Server URL is empty.\n");
+        return false;
+    }
+    if (!socketInit()) {
+        say("Socket init failed.\n");
+        return false;
+    }
+    if (!serverPing(url)) {
+        say("Could not reach server at %s.\n", url);
+        return false;
+    }
+    say("Server connected: %s\n", url);
+    return true;
+}
+
+static bool dump(const char *name, u64 most, bool usb, const char *server_url) {
     static const Content *order[MAX_CONTENTS];
     static char texts[2 * MAX_CONTENTS][48];
     static const char *names[2 * MAX_CONTENTS];
@@ -327,11 +389,12 @@ static bool dump(const char *name, u64 most, bool usb) {
 
     static Out out;
     memset(&out, 0, sizeof out);
-    Result rc = outOpen(&out, name, most, usb);
+    Result rc = outOpen(&out, name, most, usb, server_url);
     if (R_FAILED(rc)) {
         show("The file can't be created (%08X).\n", rc);
         stageClose(&out.stage);
-        if (usb) driveClose();
+        if (out.server) serverClose();
+        else if (usb) driveClose();
         return false;
     }
     const u64 start = armGetSystemTick();
@@ -456,7 +519,7 @@ static bool partSave(const Content *c) {
     strcat(ncd, ".ncd");
     strcat(info, ".codeinfo");
     const char *names[] = {ncd, info};
-    Result rc = outOpen(&out, name, c->size, false);
+    Result rc = outOpen(&out, name, c->size, false, NULL);
     if (R_FAILED(rc)) {
         show("The file can't be created (%08X).\n", rc);
         stageClose(&out.stage);
@@ -914,12 +977,24 @@ static bool run(void) {
     if (!stat(path, &st)) show("This game is already dumped there. Dumping it again replaces that file.\n");
     const bool chosen = g_resumed && !g_restart.usb;  // before the first restart
     bool usb = g_resumed && g_restart.usb && usbChosen(name);
+    bool server = false;
+    char server_url[256] = {0};
     while (!usb && !chosen) {
-        show("\nPress A to dump it to the SD card, X for a USB drive, or + to go back.\n\n");
-        const u64 down = waitFor(HidNpadButton_A | HidNpadButton_X | HidNpadButton_Plus);
+        show("\nPress A to dump it to the SD card, X for a USB drive, Y for a server, or + to go back.\n\n");
+        const u64 down = waitFor(HidNpadButton_A | HidNpadButton_X | HidNpadButton_Y | HidNpadButton_Plus);
         if (!down || (down & HidNpadButton_Plus)) return false;
         if (down & HidNpadButton_A) break;
-        usb = usbChosen(name);
+        if (down & HidNpadButton_X) {
+            usb = usbChosen(name);
+        } else if (down & HidNpadButton_Y) {
+            server = true;
+            getServerUrl(server_url, sizeof server_url);
+            if (!initServer(server_url)) {
+                show("Could not connect to server.\n");
+                continue;
+            }
+            break;
+        }
     }
     stayAwake(true);
     if (copiedProgram()) {
@@ -932,8 +1007,9 @@ static bool run(void) {
             return true;
         }
     }
-    const bool dumped = dump(name, most, usb);
+    const bool dumped = dump(name, most, usb, server ? server_url : NULL);
     if (dumped && usb) show("You can unplug the drive.\n");
+    if (dumped && server) show("You can now exit the program.\n");
     if (dumped && final) show("\nCongrats!! Now the real party can start! This is the only game we know of that\nis this way.\n");
     bool parts = false;
     for (uint32_t i = 0; i < g_content_count; i++) parts |= g_contents[i].part != NULL;
