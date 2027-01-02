@@ -338,7 +338,7 @@ static void getServerUrl(char *buf, size_t size) {
     swkbdConfigSetInitialCursorPos(&config, 1);
     swkbdConfigSetReturnButtonFlag(&config, 1);
     swkbdConfigSetBlurBackground(&config, 1);
-    swkbdConfigSetGuideText(&config, "192.168.8.5:8080");
+    swkbdConfigSetGuideText(&config, "192.168.0.12:8080");
 
     Result rc = swkbdShow(&config, buf, size);
     swkbdClose(&config);
